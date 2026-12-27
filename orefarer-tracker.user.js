@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Orefarer Tracker
 // @namespace    orefarer-tools
-// @version      1.2.0
+// @version      1.3.0
 // @description  Tracks your production jobs and asteroid deposits, and plans drone hauling. Sends nothing to the game. Optionally presses max in the refine dialog (off by default).
 // @author       Celasha and Claude, thank you to Bromancing_Llama, creator of the Orefarer Tools wiki and calculators
 // @license      CC-BY-NC-SA-4.0
@@ -267,6 +267,10 @@
         skillTarget: null, // Captain level you are aiming for
         skillLoop: '-1,-1', // Which way the flying loop goes from home
         autoMax: false, // Press max in the refine dialog. Off unless you turn it on
+        countReady: true, // Count market goods waiting to be collected as yours
+        countListed: true, // Count goods you have listed for sale as yours
+        showAlloys: true, // Alloy deposits on the Asteroids tab
+        lastTab: 'production', // Where the cogwheel goes back to
     });
     const openStations = new Set(); // Station ids whose storage is showing
     const openDeposits = new Set(); // "x,y,material" of nonstop deposits showing their figures
@@ -340,6 +344,7 @@
                 known.storageAt = serverNow();
             }
         }
+        if (known && data.selfId && station.market) readMarket(known, station.market);
         if (!known || !data.selfId || !Array.isArray(station.jobs)) return;
         if (station.jobs.length === 0 && station.jobCount !== 0) return;
         for (const job of Object.values(data.jobs)) {
@@ -347,6 +352,50 @@
         }
         for (const job of station.jobs) saveJob(job, station.id);
         known.checkedAt = serverNow();
+    }
+
+    const marketItem = (entry, quantity) => ({
+        key: entry.id,
+        id: entry.itemId ?? entry.materialId,
+        kind: entry.kind,
+        quality: entry.quality,
+        amount: Number(quantity),
+    });
+    const isListing = (order) => order?.guestId === data.selfId && order.side === 'sell';
+    const listing = (order) => marketItem(order, order.remaining ?? order.quantity);
+    const delivery = (entry) => marketItem(entry, entry.quantity ?? entry.amount);
+
+    /** What a station's market holds for you: goods listed for sale, and goods waiting to be collected */
+    function readMarket(known, market) {
+        if (Array.isArray(market.orders)) known.listed = market.orders.filter(isListing).map(listing);
+        if (Array.isArray(market.deliveries)) known.ready = market.deliveries.map(delivery);
+        known.marketAt = serverNow();
+    }
+
+    /** Changes to single orders and deliveries after the market has been sent */
+    function readMarketPatch(operations) {
+        // As with jobs, closing a panel can remove everything and then empty the list
+        const emptied = new Set(
+            operations.filter((op) => op.op === 'order' && op.ids?.length === 0).map((op) => op.path?.join('/'))
+        );
+        for (const { op, path, value } of operations) {
+            if (!Array.isArray(path) || path.at(-3) !== 'market') continue;
+            const list = path.at(-2);
+            if (list !== 'orders' && list !== 'deliveries') continue;
+            let stationId = null;
+            if (path[0] === 'playerStations') stationId = path.at(-4) === 'origin' ? data.originId : path.at(-4);
+            else if (path[0] === 'station') stationId = data.dockedId;
+            const known = data.stations[stationId];
+            if (!known || (op !== 'set' && op !== 'remove')) continue;
+            if (op === 'remove' && emptied.has(path.slice(0, -1).join('/'))) continue;
+            const field = list === 'orders' ? 'listed' : 'ready';
+            const rest = (known[field] ?? []).filter((item) => item.key !== path.at(-1));
+            if (op === 'set' && (list === 'deliveries' || isListing(value))) {
+                rest.push(list === 'orders' ? listing(value) : delivery(value));
+            }
+            known[field] = rest;
+            known.marketAt = serverNow();
+        }
     }
 
     function readLocation(location) {
@@ -842,7 +891,10 @@
         }
         for (const location of Object.values(body.locations ?? {})) readLocation(location);
         if (message.locationPatch) readLocationPatch(message.locationPatch);
-        if (Array.isArray(message.collectionPatch)) readJobPatch(message.collectionPatch);
+        if (Array.isArray(message.collectionPatch)) {
+            readJobPatch(message.collectionPatch);
+            readMarketPatch(message.collectionPatch);
+        }
         return true;
     }
 
@@ -964,22 +1016,46 @@
             cells.map((cell) => element('td', {}, [cell]))
         );
 
-    function autoMaxSetting() {
-        const box = element('input', { type: 'checkbox', checked: ui.autoMax });
-        box.addEventListener('change', () => setUi({ autoMax: box.checked }));
-        const title =
-            "Fills in the largest amount when the refine dialog opens, by pressing the dialog's own max button. " +
-            'It never queues or submits. This operates the game, so it goes beyond a read-only script: use it at your own risk.';
-        return element('label', { className: 'muted', title }, [box, ' Press max in the refine dialog']);
+    function settingsContent() {
+        const setting = (key, label, explanation) => {
+            const box = element('input', { type: 'checkbox', checked: ui[key] });
+            box.addEventListener('change', () => setUi({ [key]: box.checked }));
+            return element('div', {}, [element('label', { title: explanation }, [box, ` ${label}`])]);
+        };
+        return [
+            element('h4', { textContent: 'Craft tab: what counts as yours' }),
+            setting(
+                'countReady',
+                'Count market goods ready to collect',
+                'Includes them in Have, so they are not reported as short. ' +
+                    "Only markets you have opened are known, as of your last visit."
+            ),
+            setting(
+                'countListed',
+                'Count goods listed for sale',
+                'Includes your unsold listings in Have, for when you use the market as storage. ' +
+                    'You would need to cancel the order to use them. Only markets you have opened are known.'
+            ),
+            element('h4', { textContent: 'Asteroids tab' }),
+            setting(
+                'showAlloys',
+                'Show alloy deposits',
+                'Adds a row wherever an asteroid has both metals of an alloy. No alloy laser is needed to see them.'
+            ),
+            element('h4', { textContent: 'Game dialogs' }),
+            setting(
+                'autoMax',
+                'Press max in the refine dialog',
+                "Fills in the largest amount when the refine dialog opens, by pressing the dialog's own max button. " +
+                    'It never queues or submits. This operates the game, so it goes beyond a read-only script: use it at your own risk.'
+            ),
+        ];
     }
 
     function productionContent() {
         const jobs = Object.values(data.jobs);
         if (!jobs.length) {
-            return [
-                element('p', { textContent: "No jobs seen yet. Open a station's panel in the game." }),
-                autoMaxSetting(),
-            ];
+            return [element('p', { textContent: "No jobs seen yet. Open a station's panel in the game." })];
         }
         const soonest = (a, b) => (a.completesAt ?? Infinity) - (b.completesAt ?? Infinity);
         const byStation = new Map();
@@ -1010,7 +1086,7 @@
             });
             return [heading, table(['Kind', 'Output', 'Time left', ''], rows)];
         });
-        return [...sections, autoMaxSetting()];
+        return sections;
     }
 
     const unknown = (title) => element('span', { className: 'explained', textContent: '?', title });
@@ -1108,6 +1184,7 @@
     function stock() {
         const held = { printed: {}, refined: {}, ore: {} };
         const where = {}; // item -> place -> { printed, refined, ore }
+        const skipped = {}; // item -> notes on goods the settings leave out
         const add = (place, kind, id, quantity, quality) => {
             const type = kind === 'raw' ? 'ore' : kind;
             if (!held[type]) return;
@@ -1121,12 +1198,29 @@
         }
         const places = ['your cargo'];
         for (const station of Object.values(data.stations)) {
-            if (!station.storage?.length) continue;
             const name = station.name ?? 'Unknown station';
-            for (const item of station.storage) add(name, item.kind, item.id, item.amount, item.quality);
-            places.push(`${name} (checked ${duration(serverNow() - station.storageAt)} ago)`);
+            if (station.storage?.length) {
+                for (const item of station.storage) add(name, item.kind, item.id, item.amount, item.quality);
+                places.push(`${name} (checked ${duration(serverNow() - station.storageAt)} ago)`);
+            }
+            if (station.marketAt === undefined) continue;
+            for (const [items, counted, label] of [
+                [station.ready, ui.countReady, 'ready to collect'],
+                [station.listed, ui.countListed, 'listed for sale'],
+            ]) {
+                for (const item of items ?? []) {
+                    if (counted) add(`${name} market, ${label}`, item.kind, item.id, item.amount, item.quality);
+                    else {
+                        const what = item.kind === 'raw' ? ' of raw ore' : '';
+                        (skipped[item.id] ??= []).push(
+                            `Not counted: ${amount(item.amount)}${what} ${label} at ${name}`
+                        );
+                    }
+                }
+            }
+            places.push(`${name} market (checked ${duration(serverNow() - station.marketAt)} ago)`);
         }
-        return { held, where, places };
+        return { held, where, places, skipped };
     }
 
     /** Output of your jobs that has not been collected yet: totals, and each job by item */
@@ -1141,7 +1235,7 @@
     }
 
     /** The hover text for a "Have" figure: one line for each place and job */
-    function whereabouts(id, type, where, made) {
+    function whereabouts(id, type, where, made, skipped) {
         const lines = Object.entries(where[id] ?? {}).flatMap(([place, here]) => {
             if (type === 'printed') return here.printed > 0 ? [`${place}: ${amount(here.printed)}`] : [];
             const parts = [];
@@ -1156,7 +1250,8 @@
             const place = data.stations[job.stationId]?.name ?? 'Unknown station';
             lines.push(`In production at ${place}: ${amount(Number(job.amount))}, ${when}`);
         }
-        return lines.join('\n') || 'None seen in your cargo, station storage or jobs';
+        lines.push(...(skipped[id] ?? []));
+        return lines.join('\n') || 'None seen in your cargo, station storage, markets or jobs';
     }
 
     /**
@@ -1164,7 +1259,7 @@
      * The item asked for is always built; only its parts are taken from stock.
      */
     function craftPlan(item, quantity) {
-        const { held, where, places } = stock();
+        const { held, where, places, skipped } = stock();
         const made = producing();
         // Order parts so each is handled after everything that uses it
         const order = [];
@@ -1212,7 +1307,7 @@
             rows.push({ id, needed, refined, ore, coming, short: short > 0.005 ? short : 0 });
         }
         // Parts are listed in the order to make them
-        return { jobs: jobs.reverse(), materials: rows, places, where, made };
+        return { jobs: jobs.reverse(), materials: rows, places, where, made, skipped };
     }
 
     /** Where to mine a material, from the asteroids seen so far */
@@ -1277,7 +1372,7 @@
             element('span', {
                 className: 'explained',
                 textContent: coming > 0 ? `${amount(total)} (+${amount(coming)})` : amount(total),
-                title: whereabouts(id, type, plan.where, plan.made),
+                title: whereabouts(id, type, plan.where, plan.made, plan.skipped),
             });
         content.push(
             element('h4', {
@@ -1446,10 +1541,47 @@
         ];
     }
 
+    // Alloys are not deposits of their own. The game works them out from two metals on the same asteroid, and only
+    // shows them with the alloy laser fitted. Each is [first metal, second metal, share of the first].
+    const ALLOY_SPLITS = {
+        steel: ['iron', 'carbon', 5 / 6],
+        titanium_steel: ['iron', 'titanium', 10 / 13],
+        bronze: ['copper', 'tin', 0.88],
+        cupronickel: ['copper', 'nickel', 0.75],
+        invar: ['iron', 'nickel', 0.64],
+        silicarb: ['silicon', 'carbon', 0.7],
+    };
+
+    /** The alloy deposits an asteroid has, by the game's own formula */
+    function alloyDeposits(deposits) {
+        return Object.entries(ALLOY_SPLITS).flatMap(([alloy, [first, second, share]]) => {
+            const a = deposits.find((deposit) => deposit.material === first);
+            const b = deposits.find((deposit) => deposit.material === second);
+            if (!a || !b) return [];
+            // Each metal loses quality for every point it is away from its share of the alloy
+            const quality = Number(Math.max(0, 1 - Math.abs(a.quality - share) - Math.abs(b.quality - (1 - share))).toFixed(4));
+            const mass = Math.floor(Math.min(a.mass / share, b.mass / (1 - share)) * 100 + 1e-8) / 100;
+            if (quality <= 0) return [];
+            const part = (deposit, portion) =>
+                `${words(deposit.material)} ${+(portion * 100).toFixed(1)}% (here ${(deposit.quality * 100).toFixed(1)}%)`;
+            return [
+                {
+                    material: `unrefined_${alloy}`,
+                    mass,
+                    quality,
+                    drain: Math.max((a.drain ?? 0) / share, (b.drain ?? 0) / (1 - share)),
+                    recipe:
+                        `${words(alloy)} is ${part(a, share)} and ${part(b, 1 - share)}. ` +
+                        'Quality is 100% less how far each metal is from its share. Worked out by the tracker.',
+                },
+            ];
+        });
+    }
+
     function asteroidRows() {
         const terms = ui.search.toLowerCase().split(/\s+/).filter(Boolean);
         const rows = Object.values(data.asteroids).flatMap((asteroid) =>
-            asteroid.deposits
+            [...asteroid.deposits, ...(ui.showAlloys ? alloyDeposits(asteroid.deposits) : [])]
                 .filter((deposit) => deposit.mass >= MIN_MASS)
                 .map((deposit) => ({
                     ...deposit,
@@ -1610,13 +1742,34 @@
             }
         }
         causes.sort((a, b) => a.stops - b.stops);
-        return { material, causes, notes, station: hauling ? station : null, hauling };
+        return { material, causes, notes, station: hauling ? station : null, hauling, nonstop: hauling && haul >= rate };
+    }
+
+    /** Adds to the game's own mining box when drones carry ore off as fast as it is mined */
+    function showNonstop(outlook) {
+        const box = document.querySelector('aside[aria-label="Mining"] .hud-details');
+        if (!box) return;
+        const asteroid = outlook?.nonstop && outlook.causes.find((cause) => cause.name === 'Asteroid runs out');
+        const lines = [];
+        if (asteroid) {
+            const [first] = outlook.causes;
+            lines.push(`∞ Nonstop · Asteroid runs out in ${duration(asteroid.stops)}`);
+            if (first !== asteroid) lines.push(`Stops sooner: ${first.name} in ${duration(first.stops)}`);
+        }
+        note(
+            box,
+            lines.join('\n'),
+            '∞ = your drones carry ore away as fast as you mine it, so your hold does not fill. ' +
+                "The game's own time until full does not count them. Estimated by the tracker.",
+            'display:block;white-space:pre-line'
+        );
     }
 
     /** The live block at the top of the panel */
     function showMining() {
         if (!view) return;
         const outlook = miningOutlook();
+        showNonstop(outlook);
         view.miningBar.hidden = !outlook?.causes.length;
         if (view.miningBar.hidden) return;
         const [first, ...rest] = outlook.causes;
@@ -1781,7 +1934,8 @@
                     : `Dim ∞ = nonstop mining, but with a laser that is not fitted: ${laserNeeded(option)} `) +
                 `Your drone plan (Drones tab) can haul ${words(entry.material)} from here as fast as you mine it. ` +
                 `Measured from your home station: ${homeDistance(entry).toFixed(1)} away. ` +
-                'Click for output per hour and how long it lasts.';
+                'Click for output per hour and how long it lasts.' +
+                (entry.recipe ? ` ${entry.recipe}` : '');
             name.addEventListener('click', () => {
                 if (!openDeposits.delete(depositKey(entry))) openDeposits.add(depositKey(entry));
                 render();
@@ -1817,7 +1971,11 @@
         const shown = rows.slice(0, MAX_ROWS).flatMap((entry) => {
             const option = options.get(entry);
             const main = row([
-                option ? nonstop(entry, option) : words(entry.material),
+                option
+                    ? nonstop(entry, option)
+                    : entry.recipe
+                      ? element('span', { className: 'explained', textContent: words(entry.material), title: entry.recipe })
+                      : words(entry.material),
                 Math.round(entry.mass).toLocaleString(),
                 `${(entry.quality * 100).toFixed(1)}%`,
                 coordinates(entry),
@@ -1869,7 +2027,7 @@
         view.filters.hidden = ui.collapsed || ui.tab !== 'asteroids';
         view.stationFilters.hidden = ui.collapsed || ui.tab !== 'stations';
         view.body.hidden = ui.collapsed;
-        const content = { production: productionContent, asteroids: asteroidContent, stations: stationContent, drones: droneContent, craft: craftContent, skills: skillsContent };
+        const content = { production: productionContent, asteroids: asteroidContent, stations: stationContent, drones: droneContent, craft: craftContent, skills: skillsContent, settings: settingsContent };
         view.body.replaceChildren(...(content[ui.tab] ?? productionContent)());
         const { host } = view;
         if (!host.shadowRoot?.activeElement) host.removeAttribute('role');
@@ -1901,7 +2059,7 @@
             craft: [
                 data.position,
                 data.jobs,
-                Object.values(data.stations).map((station) => station.storage),
+                Object.values(data.stations).map((station) => [station.storage, station.ready, station.listed]),
                 Object.keys(data.asteroids),
             ],
         };
@@ -2118,6 +2276,15 @@
         const craftTab = button('Craft', () => setUi({ tab: 'craft', collapsed: false }));
         const droneTab = button('Drones', () => setUi({ tab: 'drones', collapsed: false }));
         const skillTab = button('Skills', () => setUi({ tab: 'skills', collapsed: false }));
+        // A second press goes back to the tab you were on
+        const settingsTab = button('⚙', () =>
+            setUi(
+                ui.tab === 'settings'
+                    ? { tab: ui.lastTab, collapsed: false }
+                    : { tab: 'settings', lastTab: ui.tab, collapsed: false }
+            )
+        );
+        settingsTab.title = 'Settings';
         const toggle = button('–', () => setUi({ collapsed: !ui.collapsed }));
         const bar = element('div', { className: 'bar' }, [
             element('span', { className: 'title', textContent: 'Tracker', title: 'Option (⌥)+Shift+D on a Mac (Alt+Shift+D elsewhere) saves a snapshot of the page' }),
@@ -2127,6 +2294,7 @@
             droneTab,
             craftTab,
             skillTab,
+            settingsTab,
             toggle,
         ]);
 
@@ -2178,7 +2346,7 @@
         }
         document.body.appendChild(host);
 
-        view = { tabs: { production: productionTab, asteroids: asteroidTab, stations: stationTab, drones: droneTab, craft: craftTab, skills: skillTab }, toggle, filters, stationFilters, body, targetBar, targetText, outline, miningBar, host };
+        view = { tabs: { production: productionTab, asteroids: asteroidTab, stations: stationTab, drones: droneTab, craft: craftTab, skills: skillTab, settings: settingsTab }, toggle, filters, stationFilters, body, targetBar, targetText, outline, miningBar, host };
         place(panel);
         makeMovable(panel, bar);
         window.addEventListener('resize', () => place(panel));

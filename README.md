@@ -6,11 +6,14 @@ production and what your asteroids hold, and helps plan mining, hauling and craf
 - **Production:** jobs at each station and the time left.
 - **Asteroids:** deposits you have seen, sortable, with a map outline for the one you click. ∞ marks those your drones
   can keep up with nonstop (dim if it needs a laser you have not fitted).
+  Alloy deposits are listed too, with their quality, without needing the alloy laser.
 - **Stations:** services and storage.
 - **Drones:** how far out drones can haul nonstop.
-- **Craft:** materials, parts and total build time for an item.
+- **Craft:** materials, parts and total build time for an item. ⚙ Settings chooses whether market goods ready to
+  collect or listed for sale count as yours.
 - **Skills:** Captain XP to your target level, measured from your own flights, and a loop to fly.
-- While mining, it shows when mining will stop and why, and fill times on your cargo.
+- While mining, it shows when mining will stop and why, and fill times on your cargo. If your drones keep up, the
+  game's mining box also shows when the asteroid runs out.
 
 ## Install
 
@@ -22,7 +25,7 @@ The tracker only knows what the game has shown it, so open stations and look aro
 ## What it does to the game
 
 It reads the messages the game receives and sends nothing to the game server. One optional setting,
-**Press max in the refine dialog** (on the Production tab), is off by default. Turning it on lets the script
+**Press max in the refine dialog** (under ⚙ Settings), is off by default. Turning it on lets the script
 press that button for you. It never queues or submits, but it does operate the game, so use it at your own risk.
 
 ## Credits
