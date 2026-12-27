@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Orefarer Tracker
 // @namespace    orefarer-tools
-// @version      1.1.1
+// @version      1.2.0
 // @description  Tracks your production jobs and asteroid deposits, and plans drone hauling. Sends nothing to the game. Optionally presses max in the refine dialog (off by default).
 // @author       Celasha and Claude, thank you to Bromancing_Llama, creator of the Orefarer Tools wiki and calculators
 // @license      CC-BY-NC-SA-4.0
@@ -264,6 +264,8 @@
         stationSort: 'distance',
         craftItem: '',
         craftQty: 1,
+        skillTarget: null, // Captain level you are aiming for
+        skillLoop: '-1,-1', // Which way the flying loop goes from home
         autoMax: false, // Press max in the refine dialog. Off unless you turn it on
     });
     const openStations = new Set(); // Station ids whose storage is showing
@@ -482,6 +484,191 @@
             lasersMining: self.mining?.orders?.length ?? 1,
             home: self.home ? { x: self.home.x, y: self.home.y } : null,
         };
+        trackFlight(self);
+    }
+
+    // ---------------------------------------------------------------- Captain XP from flying
+    // The server decides how much XP a flight gives, so it is measured: the XP before and after each flight.
+
+    const SETTLE = 30; // Seconds after landing before reading the XP, as it can arrive late
+
+    const gap = (a, b) => Math.hypot(a.x - b.x, a.y - b.y);
+
+    /** Records the flight that was open, if it ran from its start towards where it was headed */
+    function closeFlight(end) {
+        const flight = data.flight;
+        data.flight = null;
+        if (!flight || !end) return;
+        const distance = gap(flight.from, end);
+        // Off the line means other flights happened while the tracker was not watching
+        if (distance <= 0 || Math.abs(distance + gap(end, flight.to) - gap(flight.from, flight.to)) > 0.05) return;
+        data.flights = [
+            ...(data.flights ?? []),
+            {
+                from: flight.from,
+                to: end,
+                distance,
+                captain: data.skills.captain - flight.captain,
+                explorer: data.skills.explorer - flight.explorer,
+            },
+        ].slice(-100);
+    }
+
+    function closeSettledFlight() {
+        if (!data.flight?.endedAt || serverNow() - data.flight.endedAt < SETTLE) return;
+        closeFlight(data.flight.end);
+        save(DATA_KEY, data);
+    }
+
+    function trackFlight(self) {
+        const { captain, explorer } = self.experience?.skills ?? {};
+        if (!Number.isFinite(captain)) return;
+        closeSettledFlight();
+        const route = self.route ?? null;
+        data.skills = {
+            captain,
+            explorer: explorer ?? 0,
+            to: route ? { x: route.to.x, y: route.to.y } : null,
+            at: route || !data.position ? null : { ...data.position },
+        };
+        if (data.flight) {
+            if (route?.startedAt === data.flight.startedAt) return;
+            if (route) closeFlight(route.from);
+            else if (!data.flight.endedAt) Object.assign(data.flight, { endedAt: serverNow(), end: { ...data.position } });
+        }
+        // Only flights seen from the start, or the XP already gained on the way would be missed
+        if (route && (!data.flight || data.flight.startedAt !== route.startedAt) && serverNow() - route.startedAt < SETTLE) {
+            data.flight = {
+                from: { x: route.from.x, y: route.from.y },
+                to: { x: route.to.x, y: route.to.y },
+                startedAt: route.startedAt,
+                captain,
+                explorer: explorer ?? 0,
+            };
+        }
+    }
+
+    /** Total XP needed to reach a level, from the game's own curve */
+    function xpForLevel(level) {
+        let points = 0;
+        for (let n = 1; n < level; n++) points += Math.floor(n + 300 * 2 ** (n / 7));
+        return Math.round((Math.floor(points / 4) * 100) / 83);
+    }
+
+    function levelForXp(xp) {
+        let level = 1;
+        while (level < 200 && xp >= xpForLevel(level + 1)) level++;
+        return level;
+    }
+
+    /** Captain XP per distance over some flights, once there is enough distance to average out whole numbers */
+    function xpRate(flights) {
+        const distance = flights.reduce((sum, flight) => sum + flight.distance, 0);
+        const xp = flights.reduce((sum, flight) => sum + flight.captain, 0);
+        return distance >= 5 && xp > 0 ? xp / distance : null;
+    }
+
+    const LEG_LIMIT = { 1: 50, 2: 75, 3: 100, 4: 100 }; // Longest single flight by ship tier
+
+    function skillsContent() {
+        const skills = data.skills;
+        if (!skills) return [element('p', { textContent: 'Your experience has not been seen yet. Reload the game.' })];
+        const level = levelForXp(skills.captain);
+        const target = Math.max(level + 1, Math.floor(Number(ui.skillTarget)) || Math.floor(level / 10) * 10 + 10);
+        const needed = xpForLevel(target) - skills.captain;
+
+        const flights = data.flights ?? [];
+        const found = xpRate(flights.filter((flight) => flight.explorer > 0));
+        const repeat = xpRate(flights.filter((flight) => flight.explorer <= 0));
+        // Until measured: 1 to 1.3, from one test flight
+        const [low, high] = [repeat ?? 1, found ?? 1.3].sort((a, b) => a - b);
+        const seconds = data.mining?.flightSeconds;
+        const span = (from, to) => (from === to ? from : `${from} to ${to}`);
+        const range = (perDistance) => Math.ceil(needed / perDistance);
+
+        const input = element('input', { type: 'number', min: String(level + 1), max: '100', step: '1', value: target });
+        input.style.width = '5em';
+        input.addEventListener('change', () => setUi({ skillTarget: Number(input.value) }));
+
+        const line = (textContent, title = '') => element('div', { textContent, title });
+        const content = [
+            element('h4', { textContent: 'Captain' }),
+            line(`Level ${level}, ${skills.captain.toLocaleString()} XP`),
+            element('label', {}, ['Target level ', input]),
+            line(`${needed.toLocaleString()} XP to go`),
+            line(
+                `About ${span(range(high).toLocaleString(), range(low).toLocaleString())} distance to fly` +
+                    (seconds
+                        ? `, ${span(duration(range(high) * seconds), duration(range(low) * seconds))} with your engine`
+                        : '')
+            ),
+            line(
+                `XP per distance: new space ${found?.toFixed(2) ?? 'not measured'}, ` +
+                    `repeat space ${repeat?.toFixed(2) ?? 'not measured'}`,
+                'Measured from your own flights. A flight counts as new space if your Explorer XP rose during it. ' +
+                    'Until there is enough to go on, 1 to 1.3 is assumed, from one test flight.'
+            ),
+        ];
+
+        content.push(element('h4', { textContent: 'Route' }));
+        const home = data.mining?.home;
+        if (!home) {
+            content.push(line('Your home has not been seen yet.'));
+        } else {
+            const leg = LEG_LIMIT[data.mining.shipTier] ?? 50;
+            const loop = element(
+                'select',
+                {},
+                ['-1,-1', '1,-1', '1,1', '-1,1'].map((value) => {
+                    const [x, y] = value.split(',').map(Number);
+                    return element('option', { value, textContent: `towards (${home.x + x * leg}, ${home.y + y * leg})` });
+                })
+            );
+            loop.value = ui.skillLoop;
+            loop.addEventListener('change', () => setUi({ skillLoop: loop.value }));
+            const [sx, sy] = ui.skillLoop.split(',').map(Number);
+            const corners = [
+                { x: home.x, y: home.y },
+                { x: home.x + sx * leg, y: home.y },
+                { x: home.x + sx * leg, y: home.y + sy * leg },
+                { x: home.x, y: home.y + sy * leg },
+            ];
+            const here = skills.to ?? skills.at;
+            const index = here ? corners.findIndex((corner) => gap(corner, here) < 0.01) : -1;
+            const nearest = [...corners].sort((a, b) => (here ? gap(a, here) - gap(b, here) : 0))[0];
+            const next = index >= 0 ? corners[(index + 1) % corners.length] : nearest;
+            const label = index < 0 ? 'Join the loop at ' : skills.to ? 'After this flight: ' : 'Next leg: ';
+            content.push(
+                element('label', {}, ['Loop from home ', loop]),
+                element('div', {}, [label, coordinates(next)]),
+                line(
+                    `${corners.map((corner) => `(${corner.x}, ${corner.y})`).join(' → ')} → home, ` +
+                        `${4 * leg} distance a lap. Change direction each lap to keep finding new space.`
+                )
+            );
+        }
+
+        if (flights.length) {
+            const rows = flights
+                .slice(-5)
+                .reverse()
+                .map((flight) =>
+                    row([
+                        `${flight.from.x}, ${flight.from.y}`,
+                        `${+flight.to.x.toFixed(1)}, ${+flight.to.y.toFixed(1)}`,
+                        flight.distance.toFixed(1),
+                        `+${flight.captain}`,
+                        `+${flight.explorer}`,
+                    ])
+                );
+            content.push(
+                element('h4', { textContent: `Recent flights (${flights.length} recorded)` }),
+                table(['From', 'To', 'Distance', 'Captain XP', 'Explorer XP'], rows)
+            );
+        } else {
+            content.push(line('No flights recorded yet. Ones you start while the game is open are measured.'));
+        }
+        return content;
     }
 
     // ---------------------------------------------------------------- Drone hauling
@@ -1682,7 +1869,7 @@
         view.filters.hidden = ui.collapsed || ui.tab !== 'asteroids';
         view.stationFilters.hidden = ui.collapsed || ui.tab !== 'stations';
         view.body.hidden = ui.collapsed;
-        const content = { production: productionContent, asteroids: asteroidContent, stations: stationContent, drones: droneContent, craft: craftContent };
+        const content = { production: productionContent, asteroids: asteroidContent, stations: stationContent, drones: droneContent, craft: craftContent, skills: skillsContent };
         view.body.replaceChildren(...(content[ui.tab] ?? productionContent)());
         const { host } = view;
         if (!host.shadowRoot?.activeElement) host.removeAttribute('role');
@@ -1695,6 +1882,13 @@
         // Rounded so that routine mining and clock updates do not rebuild the table every time.
         const shownData = {
             production: [data.jobs],
+            skills: [
+                data.skills,
+                data.flights?.length,
+                data.mining?.flightSeconds,
+                data.mining?.home,
+                data.mining?.shipTier,
+            ],
             asteroids: [
                 data.position,
                 data.asteroids,
@@ -1923,6 +2117,7 @@
         const stationTab = button('Stations', () => setUi({ tab: 'stations', collapsed: false }));
         const craftTab = button('Craft', () => setUi({ tab: 'craft', collapsed: false }));
         const droneTab = button('Drones', () => setUi({ tab: 'drones', collapsed: false }));
+        const skillTab = button('Skills', () => setUi({ tab: 'skills', collapsed: false }));
         const toggle = button('–', () => setUi({ collapsed: !ui.collapsed }));
         const bar = element('div', { className: 'bar' }, [
             element('span', { className: 'title', textContent: 'Tracker', title: 'Option (⌥)+Shift+D on a Mac (Alt+Shift+D elsewhere) saves a snapshot of the page' }),
@@ -1931,6 +2126,7 @@
             stationTab,
             droneTab,
             craftTab,
+            skillTab,
             toggle,
         ]);
 
@@ -1982,7 +2178,7 @@
         }
         document.body.appendChild(host);
 
-        view = { tabs: { production: productionTab, asteroids: asteroidTab, stations: stationTab, drones: droneTab, craft: craftTab }, toggle, filters, stationFilters, body, targetBar, targetText, outline, miningBar, host };
+        view = { tabs: { production: productionTab, asteroids: asteroidTab, stations: stationTab, drones: droneTab, craft: craftTab, skills: skillTab }, toggle, filters, stationFilters, body, targetBar, targetText, outline, miningBar, host };
         place(panel);
         makeMovable(panel, bar);
         window.addEventListener('resize', () => place(panel));
@@ -1991,6 +2187,8 @@
             timers.forEach((refresh) => refresh());
             showFillTimes();
             showMining();
+            closeSettledFlight();
+            renderIfChanged();
         }, 1000);
     }
 

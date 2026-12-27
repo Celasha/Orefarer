@@ -9,6 +9,7 @@ production and what your asteroids hold, and helps plan mining, hauling and craf
 - **Stations:** services and storage.
 - **Drones:** how far out drones can haul nonstop.
 - **Craft:** materials, parts and total build time for an item.
+- **Skills:** Captain XP to your target level, measured from your own flights, and a loop to fly.
 - While mining, it shows when mining will stop and why, and fill times on your cargo.
 
 ## Install
