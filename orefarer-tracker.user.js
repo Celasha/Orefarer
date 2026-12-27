@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Orefarer Tracker
 // @namespace    orefarer-tools
-// @version      1.3.1
+// @version      1.4.0
 // @description  Tracks your production jobs and asteroid deposits, and plans drone hauling. Sends nothing to the game. Optionally presses max in the refine dialog (off by default).
 // @author       Celasha and Claude, thank you to Bromancing_Llama, creator of the Orefarer Tools wiki and calculators
 // @license      CC-BY-NC-SA-4.0
@@ -261,6 +261,9 @@
         fleet: null, // [{ id, qty }] once you change it
         distance: '',
         stationSearch: '',
+        invSearch: '',
+        invSort: 'name',
+        invReverse: false,
         stationSort: 'distance',
         craftItem: '',
         craftQty: 1,
@@ -272,6 +275,7 @@
         showAlloys: true, // Alloy deposits on the Asteroids tab
         lastTab: 'production', // Where the cogwheel goes back to
     });
+    const openItems = new Set(); // Inventory rows showing where the item is
     const openStations = new Set(); // Station ids whose storage is showing
     const openDeposits = new Set(); // "x,y,material" of nonstop deposits showing their figures
 
@@ -509,6 +513,14 @@
             operatorLevel: self.experience?.levels?.drone_operator ?? 1,
             bayCapacity: bay ? (bay[1] - 1) * 2 + Number(bay[2]) : 0,
             owned,
+            credits: Number(self.credits),
+            // Everything fitted to your ships, the one you are flying included
+            fitted: (self.ships ?? []).flatMap((ship) =>
+                Object.values(ship.equipment ?? {})
+                    .flat()
+                    .filter((part) => part?.id)
+                    .map(({ id }) => ({ id, ship: ship.customName || ship.name || 'a ship' }))
+            ),
             drones: (self.drones ?? []).map(({ itemId, enabled, enabledAt, state, waitReason, fuel }) => ({
                 itemId,
                 enabled,
@@ -920,10 +932,213 @@
         },
     });
 
+    // Market prices, from the answers to the game's own requests. Nothing is requested here, and request headers and
+    // bodies are never read.
+    function readPrices(list) {
+        if (!Array.isArray(list)) return;
+        data.prices = Object.fromEntries(
+            list.map(({ kind, itemId, buy, sell }) => [`${kind}:${itemId}`, { buy, sell }])
+        );
+        data.pricesAt = serverNow();
+        save(DATA_KEY, data);
+        renderIfChanged();
+    }
+
+    if (typeof page.fetch === 'function') {
+        const nativeFetch = page.fetch;
+        page.fetch = function (...args) {
+            const answer = nativeFetch.apply(page, args);
+            const url = String(args[0]?.url ?? args[0]);
+            if (/\/api\/player-markets(\?|$)/.test(url)) {
+                answer
+                    .then((response) => (response.ok ? response.clone().json() : null))
+                    .then(readPrices)
+                    .catch((error) => console.warn('[OrefarerTracker] Could not read market prices:', error));
+            }
+            return answer;
+        };
+    }
+
+    // ---------------------------------------------------------------- Inventory
+
+    /** Everything known to be yours, by item: how much is stored, in use, listed and being made */
+    function inventory() {
+        const items = new Map();
+        const add = (column, place, kind, id, quantity, quality) => {
+            if (!id || !(quantity > 0)) return;
+            const key = `${kind}:${id}`;
+            if (!items.has(key)) {
+                items.set(key, { key, kind, id, stored: 0, used: 0, listed: 0, making: 0, yields: 0, places: [] });
+            }
+            const item = items.get(key);
+            item[column] += quantity;
+            if (kind === 'raw') item.yields += quantity * (quality ?? 0);
+            item.places.push({ column, place, quantity, quality });
+        };
+        const mining = data.mining ?? {};
+        for (const slot of mining.slots ?? []) {
+            add('stored', 'Ship cargo', slot.kind, slot.itemId, slot.amount, slot.quality);
+        }
+        for (const station of Object.values(data.stations)) {
+            const name = station.name ?? 'Unknown station';
+            const from = (column, list, place) => {
+                for (const item of list ?? []) add(column, place, item.kind, item.id, item.amount, item.quality);
+            };
+            from('stored', station.storage, name);
+            from('stored', station.ready, `${name} market, ready to collect`);
+            from('listed', station.listed, `${name} market, listed for sale`);
+        }
+        for (const part of mining.fitted ?? []) add('used', `Fitted to ${part.ship}`, 'printed', part.id, 1);
+        for (const drone of mining.drones ?? []) {
+            add('used', `Drone bay, ${words(drone.state ?? 'docked').toLowerCase()}`, 'printed', drone.itemId, 1);
+        }
+        for (const job of Object.values(data.jobs)) {
+            const station = data.stations[job.stationId]?.name ?? 'Unknown station';
+            const kind = job.kind === 'refine' ? 'refined' : 'printed';
+            add('making', `In production at ${station}`, kind, job.itemId, Number(job.amount));
+        }
+        return [...items.values()];
+    }
+
+    const itemName = (item) => (item.kind === 'raw' ? `${words(item.id)} ore` : words(item.id));
+    const count = (value) => (value > 0 ? value.toLocaleString(undefined, { maximumFractionDigits: 2 }) : '');
+    const credits = (value) => Math.round(value).toLocaleString();
+
+    function inventoryContent() {
+        const all = inventory();
+        if (!all.length) return [element('p', { textContent: 'Nothing seen yet. Open a station in the game.' })];
+        // What could be sold: stored or listed. Not what is fitted or still being made
+        const worth = (item, side) => {
+            const price = data.prices?.[item.key]?.[side];
+            return price === undefined || price === null ? null : (item.stored + item.listed) * price;
+        };
+        const terms = ui.invSearch.toLowerCase().split(/\s+/).filter(Boolean);
+        const shown = all.filter((item) => terms.every((term) => itemName(item).toLowerCase().includes(term)));
+
+        const owned = (item) => item.stored + item.used + item.listed + item.making;
+        const most = (field) => (a, b) => b[field] - a[field];
+        const columns = {
+            name: { arrow: '▲', order: (a, b) => itemName(a).localeCompare(itemName(b)) },
+            stored: { arrow: '▼', order: most('stored') },
+            used: { arrow: '▼', order: most('used') },
+            listed: { arrow: '▼', order: most('listed') },
+            making: { arrow: '▼', order: most('making') },
+            total: { arrow: '▼', order: (a, b) => owned(b) - owned(a) },
+            buy: { arrow: '▼', order: (a, b) => (worth(b, 'buy') ?? -1) - (worth(a, 'buy') ?? -1) },
+            sell: { arrow: '▼', order: (a, b) => (worth(b, 'sell') ?? -1) - (worth(a, 'sell') ?? -1) },
+        };
+        const sortBy = columns[ui.invSort] ? ui.invSort : 'name';
+        shown.sort(columns[sortBy].order);
+        if (ui.invReverse) shown.reverse();
+
+        const heading = (key, text, explanation) => {
+            const active = key === sortBy;
+            const flipped = { '▲': '▼', '▼': '▲' }[columns[key].arrow];
+            return [
+                `${text}${active ? ` ${ui.invReverse ? flipped : columns[key].arrow}` : ''}`,
+                `${explanation}. Click to sort by this; click again to reverse. ▲ lowest first, ▼ highest first.`,
+                () => setUi({ invSort: key, invReverse: active && !ui.invReverse }),
+            ];
+        };
+        const value = (item, side) => {
+            if (!(item.stored + item.listed > 0)) return '';
+            const total = worth(item, side);
+            return total === null ? unknown('No price seen for this item. Open the market in the game.') : credits(total);
+        };
+
+        const rows = shown.flatMap((item) => {
+            const name = element('span', {
+                className: 'explained',
+                textContent: itemName(item),
+                title:
+                    item.kind === 'raw'
+                        ? `Refines to ${count(item.yields) || 0} m³. Click to show where it is.`
+                        : 'Click to show where it is.',
+            });
+            name.style.cursor = 'pointer';
+            name.addEventListener('click', () => {
+                if (!openItems.delete(item.key)) openItems.add(item.key);
+                render();
+            });
+            const main = row([
+                name,
+                count(owned(item)),
+                count(item.stored),
+                count(item.used),
+                count(item.listed),
+                count(item.making),
+                value(item, 'buy'),
+                value(item, 'sell'),
+            ]);
+            if (!openItems.has(item.key)) return [main];
+            const places = item.places.map(({ place, quantity, quality }) =>
+                element('div', {
+                    textContent:
+                        `${place}: ${count(quantity)}` +
+                        (item.kind === 'raw' ? ` at ${((quality ?? 0) * 100).toFixed(1)}%` : ''),
+                })
+            );
+            return [main, element('tr', {}, [element('td', { colSpan: 8, className: 'muted' }, places)])];
+        });
+
+        const sum = (side) => shown.reduce((total, item) => total + (worth(item, side) ?? 0), 0);
+        const content = [];
+        if (data.prices) {
+            content.push(
+                element('p', {
+                    title:
+                        'Stored and listed goods only, at the prices last seen. Items without a price are left out. ' +
+                        'Buy orders only take so much, so selling everything at once would bring in less.',
+                    textContent:
+                        `Worth ${credits(sum('buy'))} to buyers now, ${credits(sum('sell'))} at the lowest asking ` +
+                        `prices${terms.length ? ' (shown items)' : ''}.`,
+                })
+            );
+        }
+        if (Number.isFinite(data.mining?.credits)) {
+            content.push(element('p', { textContent: `Credits: ${credits(data.mining.credits)}` }));
+        }
+        content.push(
+            table(
+                [
+                    heading('name', 'Item', 'Name. Click one to see where it is'),
+                    heading('total', 'Total', 'Stored, in use, listed and being made, added together'),
+                    heading('stored', 'Stored', 'In your cargo, in stations, or bought and waiting to be collected'),
+                    heading('used', 'In use', 'Fitted to your ships, and your drones'),
+                    heading('listed', 'Listed', 'In your unsold sell orders'),
+                    heading('making', 'Making', 'Output of jobs you have not collected'),
+                    heading('buy', 'Sell now', 'Credits for your stored and listed amounts at the best buy order'),
+                    heading('sell', 'At ask', 'Credits for your stored and listed amounts at the lowest asking price'),
+                ],
+                rows
+            )
+        );
+        const checked = Object.values(data.stations)
+            .filter((station) => station.storage?.length || station.marketAt !== undefined)
+            .map((station) => {
+                const parts = [];
+                if (station.storage?.length) parts.push(`storage ${duration(serverNow() - station.storageAt)} ago`);
+                if (station.marketAt !== undefined) {
+                    parts.push(`market ${duration(serverNow() - station.marketAt)} ago`);
+                }
+                return `${station.name ?? 'Unknown station'} (${parts.join(', ')})`;
+            });
+        content.push(
+            element('p', {
+                className: 'muted',
+                textContent:
+                    `Checked: ${checked.join('; ') || 'no stations'}. ` +
+                    `Prices: ${data.pricesAt ? `${duration(serverNow() - data.pricesAt)} ago` : 'not seen, open the market'}. ` +
+                    'Cargo on ships you are not flying is not seen.',
+            })
+        );
+        return content;
+    }
+
     // ---------------------------------------------------------------- Panel
 
     const STYLE = `
-        .panel { position: fixed; z-index: 2147483646; width: 520px; max-width: 95vw; background: #15181d; color: #dde3ea;
+        .panel { position: fixed; z-index: 2147483646; width: 610px; max-width: 95vw; background: #15181d; color: #dde3ea;
             border: 1px solid #4a5260; border-radius: 6px; font: 12px/1.4 sans-serif; box-shadow: 0 4px 16px #0008; }
         .bar { display: flex; gap: 4px; align-items: center; padding: 4px 6px; cursor: move; user-select: none; }
         .title { flex: 1; font-weight: bold; }
@@ -933,6 +1148,11 @@
         button.active { background: #3b5b88; }
         .filters { display: flex; gap: 4px; padding: 4px 6px; }
         .filters input { flex: 1; min-width: 0; }
+        /* Tabs run down the side, so adding one never pushes anything onto another line */
+        .main { display: flex; border-top: 1px solid #2b313b; }
+        .nav { display: flex; flex-direction: column; gap: 4px; padding: 6px; border-right: 1px solid #2b313b; }
+        .nav button { text-align: left; }
+        .content { flex: 1; min-width: 0; padding-left: 6px; }
         .body { max-height: 50vh; overflow: auto; padding: 0 6px 6px; }
         table { width: 100%; border-collapse: collapse; }
         th, td { text-align: left; padding: 2px 6px 2px 0; border-bottom: 1px solid #2b313b; }
@@ -1755,15 +1975,17 @@
         const lines = [];
         if (asteroid) {
             const [first] = outlook.causes;
-            lines.push(`∞ Nonstop · Asteroid runs out in ${duration(asteroid.stops)}`);
+            lines.push(`∞ Runs out in ${duration(asteroid.stops)}`);
             if (first !== asteroid) lines.push(`Stops sooner: ${first.name} in ${duration(first.stops)}`);
         }
         note(
             box,
             lines.join('\n'),
-            '∞ = your drones carry ore away as fast as you mine it, so your hold does not fill. ' +
+            '∞ = nonstop: your drones carry ore away as fast as you mine it, so your hold does not fill. ' +
+                'The time is until the asteroid has none of this ore left. ' +
                 "The game's own time until full does not count them. Estimated by the tracker.",
-            'display:block;white-space:pre-line'
+            // Its own row, and contain stops it widening the game's box
+            'flex-basis:100%;contain:inline-size;white-space:pre-line'
         );
     }
 
@@ -2028,8 +2250,10 @@
         view.toggle.title = ui.collapsed ? 'Expand the panel' : 'Collapse the panel';
         view.filters.hidden = ui.collapsed || ui.tab !== 'asteroids';
         view.stationFilters.hidden = ui.collapsed || ui.tab !== 'stations';
+        view.inventoryFilters.hidden = ui.collapsed || ui.tab !== 'inventory';
+        view.main.hidden = ui.collapsed;
         view.body.hidden = ui.collapsed;
-        const content = { production: productionContent, asteroids: asteroidContent, stations: stationContent, drones: droneContent, craft: craftContent, skills: skillsContent, settings: settingsContent };
+        const content = { production: productionContent, asteroids: asteroidContent, stations: stationContent, drones: droneContent, craft: craftContent, skills: skillsContent, settings: settingsContent, inventory: inventoryContent };
         view.body.replaceChildren(...(content[ui.tab] ?? productionContent)());
         const { host } = view;
         if (!host.shadowRoot?.activeElement) host.removeAttribute('role');
@@ -2042,6 +2266,14 @@
         // Rounded so that routine mining and clock updates do not rebuild the table every time.
         const shownData = {
             production: [data.jobs],
+            inventory: [
+                data.jobs,
+                data.prices,
+                data.mining?.credits,
+                (data.mining?.slots ?? []).map((slot) => [slot.itemId, Math.round(slot.amount)]),
+                (data.mining?.fitted ?? []).map((part) => part.id),
+                Object.values(data.stations).map((station) => [station.storage, station.ready, station.listed]),
+            ],
             skills: [
                 data.skills,
                 data.flights?.length,
@@ -2277,6 +2509,7 @@
         const stationTab = button('Stations', () => setUi({ tab: 'stations', collapsed: false }));
         const craftTab = button('Craft', () => setUi({ tab: 'craft', collapsed: false }));
         const droneTab = button('Drones', () => setUi({ tab: 'drones', collapsed: false }));
+        const inventoryTab = button('Inventory', () => setUi({ tab: 'inventory', collapsed: false }));
         const skillTab = button('Skills', () => setUi({ tab: 'skills', collapsed: false }));
         // A second press goes back to the tab you were on
         const settingsTab = button('⚙', () =>
@@ -2290,12 +2523,6 @@
         const toggle = button('–', () => setUi({ collapsed: !ui.collapsed }));
         const bar = element('div', { className: 'bar' }, [
             element('span', { className: 'title', textContent: 'Tracker', title: 'Option (⌥)+Shift+D on a Mac (Alt+Shift+D elsewhere) saves a snapshot of the page' }),
-            productionTab,
-            asteroidTab,
-            stationTab,
-            droneTab,
-            craftTab,
-            skillTab,
             settingsTab,
             toggle,
         ]);
@@ -2330,10 +2557,24 @@
         stationSort.value = ui.stationSort;
         stationSort.addEventListener('change', () => setUi({ stationSort: stationSort.value }));
         const stationFilters = element('div', { className: 'filters' }, [stationSearch, stationSort]);
+        const invSearch = element('input', { type: 'search', placeholder: 'Item', value: ui.invSearch });
+        invSearch.addEventListener('input', () => setUi({ invSearch: invSearch.value }));
+        const inventoryFilters = element('div', { className: 'filters' }, [invSearch]);
 
         // A shadow root keeps the game's styles and ours apart
         const host = element('div');
-        const panel = element('div', { className: 'panel' }, [bar, miningBar, filters, stationFilters, body, targetBar]);
+        const nav = element('div', { className: 'nav' }, [
+            productionTab,
+            asteroidTab,
+            stationTab,
+            droneTab,
+            craftTab,
+            inventoryTab,
+            skillTab,
+        ]);
+        const column = element('div', { className: 'content' }, [filters, stationFilters, inventoryFilters, body]);
+        const main = element('div', { className: 'main' }, [nav, column]);
+        const panel = element('div', { className: 'panel' }, [bar, miningBar, main, targetBar]);
         const outline = element('div', { className: 'outline', hidden: true });
         host.attachShadow({ mode: 'open' }).append(element('style', { textContent: STYLE }), panel, outline);
         host.setAttribute('data-orefarer-tracker', '');
@@ -2348,7 +2589,7 @@
         }
         document.body.appendChild(host);
 
-        view = { tabs: { production: productionTab, asteroids: asteroidTab, stations: stationTab, drones: droneTab, craft: craftTab, skills: skillTab, settings: settingsTab }, toggle, filters, stationFilters, body, targetBar, targetText, outline, miningBar, host };
+        view = { tabs: { production: productionTab, asteroids: asteroidTab, stations: stationTab, drones: droneTab, craft: craftTab, skills: skillTab, settings: settingsTab, inventory: inventoryTab }, toggle, main, filters, stationFilters, inventoryFilters, body, targetBar, targetText, outline, miningBar, host };
         place(panel);
         makeMovable(panel, bar);
         window.addEventListener('resize', () => place(panel));
