@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Orefarer Tracker
 // @namespace    orefarer-tools
-// @version      1.0.0
+// @version      1.1.0
 // @description  Tracks your production jobs and asteroid deposits, and plans drone hauling. Sends nothing to the game. Optionally presses max in the refine dialog (off by default).
 // @author       Celasha and Claude, thank you to Bromancing_Llama, creator of the Orefarer Tools wiki and calculators
 // @license      CC-BY-NC-SA-4.0
@@ -443,6 +443,16 @@
             asteroidId: self.mining?.asteroidId ?? null,
             multipliers: { mining, droneSpeed, droneCapacity, droneFuel, printingSpeed, fabricationSpeed },
             shipTier: self.shipTier,
+            miningLevel: self.experience?.levels?.mining ?? 1,
+            // Lasers fitted to your other ships
+            stowed: (self.ships ?? [])
+                .filter((ship) => !ship.active)
+                .flatMap((ship) =>
+                    [ship.equipment?.laser]
+                        .flat()
+                        .filter(Boolean)
+                        .map(({ id }) => ({ id, ship: ship.customName || ship.name || 'another ship' }))
+                ),
             cargo: self.cargo?.capacity ?? null,
             flightSeconds: [self.engine].flat().find(Boolean)?.timePerDistance ?? null, // Per unit of distance
             operatorLevel: self.experience?.levels?.drone_operator ?? 1,
@@ -507,6 +517,86 @@
                     range: drone.tank / (2 * burn), // Furthest round trip on a full tank
                 };
             });
+    }
+
+    // Every mining laser in the game: ore lasers in tiers 1 to 4 (tin and nickel from 2), alloy lasers in 3 and 4.
+    // Any ore laser also mines water.
+    const LASER_RATE = [0, 0.1, 0.15, 0.2, 0.225]; // m³ per second by tier
+    const LASER_ORES = ['iron', 'copper', 'silicon', 'carbon', 'titanium', 'silver', 'gold', 'uranium', 'tin', 'nickel'];
+    const LASER_LEVEL = [0, 1, 10, 20, 30]; // Mining level needed to operate each tier
+
+    const LASERS = [
+        ...LASER_ORES.flatMap((ore) =>
+            [1, 2, 3, 4]
+                .filter((tier) => tier > 1 || (ore !== 'tin' && ore !== 'nickel'))
+                .map((tier) => ({
+                    id: `${ore}_mining_laser${tier > 1 ? `_t${tier}` : ''}`,
+                    name: `T${tier} ${words(ore)} Mining Laser`,
+                    tier,
+                    materials: [ore, 'water'],
+                }))
+        ),
+        ...['steel', 'titanium_steel', 'bronze', 'cupronickel', 'invar', 'silicarb'].flatMap((alloy) =>
+            [3, 4].map((tier) => ({
+                id: `veyran_${alloy}_laser${tier > 3 ? '_t4' : ''}`,
+                name: `T${tier} Veyran ${words(alloy)} Laser`,
+                tier,
+                materials: [`unrefined_${alloy}`],
+            }))
+        ),
+    ];
+
+    /** Where each laser you have but are not using here is kept: id -> places */
+    function sparedLasers() {
+        const places = new Map();
+        const add = (id, place) => {
+            if (!places.has(id)) places.set(id, new Set());
+            places.get(id).add(place);
+        };
+        for (const { id, ship } of data.mining?.stowed ?? []) add(id, `fitted to ${ship}`);
+        for (const slot of data.mining?.slots ?? []) add(slot.itemId, 'in your cargo');
+        for (const station of Object.values(data.stations)) {
+            for (const item of station.storage ?? []) add(item.id, `stored at ${station.name ?? 'a station'}`);
+        }
+        return places;
+    }
+
+    /**
+     * How a deposit could be mined nonstop: with the fitted laser, or else with one you would have to fit.
+     * @returns {?{fitted: boolean, rate: number, laser: ?object, places: ?Set<string>}} null if drones cannot keep up
+     */
+    function nonstopOption(entry, drones, spares) {
+        const material = entry.material.replace(/ /g, '_');
+        const distance = homeDistance(entry);
+        if (distance === null) return null;
+        const keepsUp = (rate) => rate !== null && distance <= sustainableDistance(drones, rate);
+        const fittedRate = miningRate(material);
+        if (keepsUp(fittedRate)) return { fitted: true, rate: fittedRate };
+
+        const usable = LASERS.filter((laser) => laser.materials.includes(material));
+        const owned = usable.filter((laser) => spares.has(laser.id));
+        // Fastest of yours that the drones can keep up with. With none of yours, the slowest there is
+        const candidates = owned.length
+            ? owned.sort((a, b) => b.tier - a.tier)
+            : fittedRate === null
+              ? usable.sort((a, b) => a.tier - b.tier).slice(0, 1)
+              : [];
+        const talent = data.mining?.multipliers.mining?.[material] ?? 1;
+        for (const laser of candidates) {
+            const rate = LASER_RATE[laser.tier] * talent;
+            if (keepsUp(rate)) return { fitted: false, rate, laser, places: spares.get(laser.id) ?? null };
+        }
+        return null;
+    }
+
+    /** What it takes to use a laser that is not fitted */
+    function laserNeeded({ laser, places }) {
+        const needs = [places ? `You have one ${[...places].join(' and ')}.` : 'The tracker has not seen one you own.'];
+        if (laser.tier > (data.mining.shipTier ?? 1)) needs.push(`It needs a T${laser.tier} ship or higher.`);
+        if (LASER_LEVEL[laser.tier] > (data.mining.miningLevel ?? 1)) {
+            needs.push(`It needs Mining level ${LASER_LEVEL[laser.tier]}.`);
+        }
+        return `${laser.name}. ${needs.join(' ')}`;
     }
 
     /** m³ per second the fleet can carry over a distance */
@@ -1191,9 +1281,9 @@
     }
 
     /** Output, how long it lasts, fuel and storage for mining one deposit nonstop from home */
-    function nonstopFigures(entry, drones) {
+    function nonstopFigures(entry, drones, option) {
         const id = entry.material.replace(/ /g, '_');
-        const rate = miningRate(id);
+        const { rate } = option;
         const perHour = rate * 3600;
         const distance = homeDistance(entry);
 
@@ -1207,6 +1297,7 @@
         const fuelPerHour = distance > 0 ? (burnPerSecond / hauling(drones, distance)) * perHour : 0;
 
         const lines = [
+            ...(option.fitted ? [] : [`With a ${laserNeeded(option)}`]),
             `Per hour: ${Math.round(perHour).toLocaleString()} m³ ore, ${(perHour * entry.quality).toFixed(1)} m³ refined`,
             `Lasts: ${duration(lasts)}${drain - rate > 0.001 ? ', counting other miners' : ''}` +
                 ` (${Math.round(rate * lasts).toLocaleString()} m³ for you)`,
@@ -1487,24 +1578,23 @@
             return [element('p', { textContent: ui.search ? 'No matching deposits.' : 'No asteroids seen yet.' })];
         }
         const drones = data.mining ? fleetStats() : [];
-        const sustained = (entry) => {
-            const id = entry.material.replace(/ /g, '_');
-            const rate = miningRate(id);
-            const distance = homeDistance(entry);
-            return rate !== null && distance !== null && distance <= sustainableDistance(drones, rate);
-        };
+        const spares = data.mining ? sparedLasers() : new Map();
+        const options = new Map(rows.map((entry) => [entry, data.mining ? nonstopOption(entry, drones, spares) : null]));
+        const rank = (entry) => (options.get(entry) ? (options.get(entry).fitted ? 2 : 1) : 0);
         let marked = false;
         const depositKey = (entry) => `${entry.x},${entry.y},${entry.material}`;
-        const nonstop = (entry) => {
+        const nonstop = (entry, option) => {
             marked = true;
-            const name = element('span', {
-                className: 'ready explained',
-                textContent: `∞ ${words(entry.material)}`,
-                title:
-                    `∞ = nonstop mining. Your drone plan (Drones tab) can haul ${words(entry.material)} from here ` +
-                    `as fast as you mine it. Measured from your home station: ${homeDistance(entry).toFixed(1)} away. ` +
-                    'Click for output per hour and how long it lasts.',
-            });
+            const symbol = element('span', { textContent: '∞' });
+            if (!option.fitted) symbol.style.opacity = '0.45';
+            const name = element('span', { className: 'ready explained' }, [symbol, ` ${words(entry.material)}`]);
+            name.title =
+                (option.fitted
+                    ? '∞ = nonstop mining with your fitted laser. '
+                    : `Dim ∞ = nonstop mining, but with a laser that is not fitted: ${laserNeeded(option)} `) +
+                `Your drone plan (Drones tab) can haul ${words(entry.material)} from here as fast as you mine it. ` +
+                `Measured from your home station: ${homeDistance(entry).toFixed(1)} away. ` +
+                'Click for output per hour and how long it lasts.';
             name.addEventListener('click', () => {
                 if (!openDeposits.delete(depositKey(entry))) openDeposits.add(depositKey(entry));
                 render();
@@ -1523,7 +1613,7 @@
         const columns = {
             material: {
                 arrow: '▲',
-                order: (a, b) => sustained(b) - sustained(a) || a.material.localeCompare(b.material) || nearest(a, b),
+                order: (a, b) => rank(b) - rank(a) || a.material.localeCompare(b.material) || nearest(a, b),
             },
             mass: { arrow: '▼', order: (a, b) => b.mass - a.mass },
             quality: { arrow: '▼', order: (a, b) => b.quality - a.quality },
@@ -1538,8 +1628,9 @@
         if (ui.sortReverse) rows.reverse();
 
         const shown = rows.slice(0, MAX_ROWS).flatMap((entry) => {
+            const option = options.get(entry);
             const main = row([
-                sustained(entry) ? nonstop(entry) : words(entry.material),
+                option ? nonstop(entry, option) : words(entry.material),
                 Math.round(entry.mass).toLocaleString(),
                 `${(entry.quality * 100).toFixed(1)}%`,
                 coordinates(entry),
@@ -1548,8 +1639,8 @@
                 yielded(entry),
                 ageCell(entry.seenAt),
             ]);
-            if (!sustained(entry) || !openDeposits.has(depositKey(entry))) return [main];
-            const figures = nonstopFigures(entry, drones).map((textContent) => element('div', { textContent }));
+            if (!option || !openDeposits.has(depositKey(entry))) return [main];
+            const figures = nonstopFigures(entry, drones, option).map((textContent) => element('div', { textContent }));
             return [main, element('tr', {}, [element('td', { colSpan: 8, className: 'muted' }, figures)])];
         });
         const heading = (key, text, explanation) => {
@@ -1563,7 +1654,7 @@
             ];
         };
         const headings = [
-            heading('material', 'Material', 'Sorts ∞ (nonstop) deposits to the top, then by name'),
+            heading('material', 'Material', 'Sorts ∞ (nonstop) deposits to the top, bright before dim, then by name'),
             heading('mass', 'Mass', 'm³ left in the deposit'),
             heading('quality', 'Quality', 'Share of the ore that refines into material'),
             heading('at', 'At', 'Map coordinates (x, y)'),
@@ -1574,7 +1665,7 @@
         ];
         const content = [table(headings, shown)];
         if (marked) {
-            content.unshift(element('p', { className: 'muted', textContent: '∞ = your drones can keep up from home. Click one for figures.' }));
+            content.unshift(element('p', { className: 'muted', textContent: '∞ = your drones can keep up from home (dim: needs another laser). Click one for figures.' }));
         }
         if (rows.length > shown.length) {
             content.push(element('p', { textContent: `Showing ${shown.length} of ${rows.length}. Search to narrow.` }));
@@ -1602,7 +1693,12 @@
         // Rounded so that routine mining and clock updates do not rebuild the table every time.
         const shownData = {
             production: [data.jobs],
-            asteroids: [data.position, data.asteroids, data.mining],
+            asteroids: [
+                data.position,
+                data.asteroids,
+                data.mining,
+                Object.values(data.stations).map((station) => station.storage),
+            ],
             drones: [data.position, data.mining],
             stations: [data.position, data.stations, data.jobs, data.mining?.flightSeconds],
             // Leaves out routine mining changes, which would close the item list while you are choosing

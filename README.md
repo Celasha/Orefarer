@@ -4,7 +4,8 @@ A userscript for [Orefarer](https://play.orefarer.space/). It adds a movable pan
 production and what your asteroids hold, and helps plan mining, hauling and crafting.
 
 - **Production:** jobs at each station and the time left.
-- **Asteroids:** deposits you have seen, sortable, with a map outline for the one you click.
+- **Asteroids:** deposits you have seen, sortable, with a map outline for the one you click. ∞ marks those your drones
+  can keep up with nonstop (dim if it needs a laser you have not fitted).
 - **Stations:** services and storage.
 - **Drones:** how far out drones can haul nonstop.
 - **Craft:** materials, parts and total build time for an item.
@@ -13,7 +14,7 @@ production and what your asteroids hold, and helps plan mining, hauling and craf
 ## Install
 
 1. Install [Tampermonkey](https://www.tampermonkey.net/).
-2. Install [the script](https://raw.githubusercontent.com/Celasha/Orefarer/main/orefarer-tracker.user.js).
+2. Install [Orefarer Tracker from Greasy Fork](https://greasyfork.org/en/scripts/613291-orefarer-tracker).
 
 The tracker only knows what the game has shown it, so open stations and look around to fill it in.
 
