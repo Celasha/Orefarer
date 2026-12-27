@@ -1640,9 +1640,17 @@
             heading,
             timed('div', (node) => {
                 node.className = 'muted';
-                node.textContent =
-                    `To start: printing ${duration(printing)}, fabricating ${duration(fabricating)} · ` +
-                    `Running jobs: ${duration(waiting())}`;
+                const toQueue = [
+                    printing > 0 ? `printing ${duration(printing)}` : '',
+                    fabricating > 0 ? `fabricating ${duration(fabricating)}` : '',
+                ].filter(Boolean);
+                const running = waiting();
+                node.textContent = [
+                    toQueue.length ? `Still to queue: ${toQueue.join(', ')}` : 'Everything is queued',
+                    running > 0 ? `Waiting on running jobs: ${duration(running)}` : '',
+                ]
+                    .filter(Boolean)
+                    .join(' · ');
             }),
             element('h4', { textContent: 'Materials (refined m³)' }),
             !plan.materials.length
