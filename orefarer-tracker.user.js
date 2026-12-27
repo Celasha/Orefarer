@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Orefarer Tracker
 // @namespace    orefarer-tools
-// @version      1.4.1
+// @version      1.5.0
 // @description  Tracks your production jobs and asteroid deposits, and plans drone hauling. Sends nothing to the game. Optionally presses max in the refine dialog (off by default).
 // @author       Celasha and Claude, thank you to Bromancing_Llama, creator of the Orefarer Tools wiki and calculators
 // @license      CC-BY-NC-SA-4.0
@@ -264,6 +264,8 @@
         invSearch: '',
         invSort: 'name',
         invReverse: false,
+        invGroup: 'category', // category, tier, place or none
+        invClosed: [], // Inventory groups you have folded away
         stationSort: 'distance',
         craftItem: '',
         craftQty: 1,
@@ -1004,73 +1006,152 @@
     const count = (value) => (value > 0 ? value.toLocaleString(undefined, { maximumFractionDigits: 2 }) : '');
     const credits = (value) => Math.round(value).toLocaleString();
 
+    // Groups in the order they are listed, much as the game names them
+    const CATEGORIES = [
+        'Ore',
+        'Refined materials',
+        'Alloys',
+        'Fuel',
+        'Components',
+        'Laser heads',
+        'Design packages',
+        'Blueprints',
+        'Mining lasers',
+        'Engines',
+        'Drones and drone bays',
+        'Modules and equipment',
+        'Other',
+    ];
+
+    function categoryOf({ id, kind }) {
+        if (kind === 'raw') return 'Ore';
+        if (id === 'fuel' || id === 'methane' || id.includes('cartridge')) return 'Fuel';
+        if (kind === 'refined') return ALLOY_SPLITS[id] ? 'Alloys' : 'Refined materials';
+        if (id.startsWith('blueprint')) return 'Blueprints';
+        if (id.includes('design')) return 'Design packages';
+        if (id.endsWith('_laser_head')) return 'Laser heads';
+        if (DRONES[id] || id.startsWith('drone_bay')) return 'Drones and drone bays';
+        if (RECIPES[id]?.[0] === 'p') return 'Components';
+        if (id.includes('laser')) return 'Mining lasers';
+        if (id.startsWith('engine')) return 'Engines';
+        return RECIPES[id] ? 'Modules and equipment' : 'Other';
+    }
+
+    /** The tier of a piece of equipment, or 0 for goods that have none */
+    function tierOf({ id, kind }) {
+        if (kind !== 'printed') return 0;
+        if (DRONES[id]) return DRONES[id].tier;
+        const tier = /_t(\d)(?:_|$)/.exec(id)?.[1];
+        if (tier) return Number(tier);
+        // Lasers leave the tier off their first one
+        if (id.endsWith('_mining_laser')) return 1;
+        return /^veyran_.+_laser$/.test(id) ? 3 : 0;
+    }
+
     function inventoryContent() {
         const all = inventory();
         if (!all.length) return [element('p', { textContent: 'Nothing seen yet. Open a station in the game.' })];
+        const terms = ui.invSearch.toLowerCase().split(/\s+/).filter(Boolean);
+        const found = all.filter((item) =>
+            terms.every((term) => `${itemName(item)} ${categoryOf(item)}`.toLowerCase().includes(term))
+        );
+        const byPlace = ui.invGroup === 'place';
+
+        // By place, each row is what one place holds, so an item can appear under several
+        let rows = found.map((item) => ({ ...item, total: item.stored + item.used + item.listed + item.making }));
+        if (byPlace) {
+            const at = new Map();
+            for (const item of found) {
+                for (const { column, place, quantity } of item.places) {
+                    const key = `${place}|${item.key}`;
+                    if (!at.has(key)) {
+                        at.set(key, { ...item, group: place, total: 0, stored: 0, used: 0, listed: 0, making: 0 });
+                    }
+                    at.get(key).total += quantity;
+                    at.get(key)[column] += quantity;
+                }
+            }
+            rows = [...at.values()];
+        }
+
         // What could be sold: stored or listed. Not what is fitted or still being made
         const worth = (item, side) => {
             const price = data.prices?.[item.key]?.[side];
             return price === undefined || price === null ? null : (item.stored + item.listed) * price;
         };
-        const terms = ui.invSearch.toLowerCase().split(/\s+/).filter(Boolean);
-        const shown = all.filter((item) => terms.every((term) => itemName(item).toLowerCase().includes(term)));
+        const sum = (list, side) => list.reduce((total, item) => total + (worth(item, side) ?? 0), 0);
 
-        const owned = (item) => item.stored + item.used + item.listed + item.making;
-        const most = (field) => (a, b) => b[field] - a[field];
-        const columns = {
-            name: { arrow: '▲', order: (a, b) => itemName(a).localeCompare(itemName(b)) },
-            stored: { arrow: '▼', order: most('stored') },
-            used: { arrow: '▼', order: most('used') },
-            listed: { arrow: '▼', order: most('listed') },
-            making: { arrow: '▼', order: most('making') },
-            total: { arrow: '▼', order: (a, b) => owned(b) - owned(a) },
-            buy: { arrow: '▼', order: (a, b) => (worth(b, 'buy') ?? -1) - (worth(a, 'buy') ?? -1) },
-            sell: { arrow: '▼', order: (a, b) => (worth(b, 'sell') ?? -1) - (worth(a, 'sell') ?? -1) },
+        // Columns with nothing in them are left out
+        const extra = ['used', 'listed', 'making'].filter((field) => rows.some((item) => item[field] > 0));
+        const split = byPlace || !extra.length ? [] : ['stored', ...extra];
+        const LABELS = {
+            total: ['Total', 'Stored, in use, listed and being made, added together'],
+            stored: ['Stored', 'In your cargo, in stations, or bought and waiting to be collected'],
+            used: ['In use', 'Fitted to your ships, and your drones'],
+            listed: ['Listed', 'In your unsold sell orders'],
+            making: ['Making', 'Output of jobs you have not collected'],
+            buy: ['Sell now', 'Credits for your stored and listed amounts at the best buy order'],
+            sell: ['At ask', 'Credits for your stored and listed amounts at the lowest asking price'],
         };
-        const sortBy = columns[ui.invSort] ? ui.invSort : 'name';
-        shown.sort(columns[sortBy].order);
-        if (ui.invReverse) shown.reverse();
+        const keys = ['name', 'total', ...split, 'buy', 'sell'];
 
-        const heading = (key, text, explanation) => {
-            const active = key === sortBy;
-            const flipped = { '▲': '▼', '▼': '▲' }[columns[key].arrow];
+        const byName = (a, b) => itemName(a).localeCompare(itemName(b)) || tierOf(a) - tierOf(b);
+        const order = (a, b) => {
+            if (ui.invSort === 'name' || !keys.includes(ui.invSort)) return byName(a, b);
+            const of = (item) =>
+                ui.invSort === 'buy' || ui.invSort === 'sell' ? (worth(item, ui.invSort) ?? -1) : item[ui.invSort];
+            return of(b) - of(a) || byName(a, b);
+        };
+        rows.sort(order);
+        if (ui.invReverse) rows.reverse();
+
+        const heading = (key) => {
+            const [text, explanation] = key === 'name' ? ['Item', 'Name. Click one to see where it is'] : LABELS[key];
+            const active = key === (keys.includes(ui.invSort) ? ui.invSort : 'name');
+            // Names start at A, numbers at the largest
+            const down = (key !== 'name') !== ui.invReverse;
             return [
-                `${text}${active ? ` ${ui.invReverse ? flipped : columns[key].arrow}` : ''}`,
+                `${text}${active ? (down ? ' ▼' : ' ▲') : ''}`,
                 `${explanation}. Click to sort by this; click again to reverse. ▲ lowest first, ▼ highest first.`,
                 () => setUi({ invSort: key, invReverse: active && !ui.invReverse }),
             ];
         };
-        const value = (item, side) => {
+
+        const none = (title) => element('span', { className: 'explained muted', textContent: '–', title });
+        const money = (item, side) => {
             if (!(item.stored + item.listed > 0)) return '';
             const total = worth(item, side);
-            return total === null ? unknown('No price seen for this item. Open the market in the game.') : credits(total);
+            if (total === null) return none('No price seen for this item. Open the market in the game.');
+            const each = data.prices[item.key][side];
+            return element('span', { textContent: credits(total), title: `${each.toLocaleString()} each` });
         };
+        const number = (cell) => element('td', { className: 'number' }, [cell]);
 
-        const rows = shown.flatMap((item) => {
-            const name = element('span', {
-                className: 'explained',
-                textContent: itemName(item),
-                title:
-                    item.kind === 'raw'
-                        ? `Refines to ${count(item.yields) || 0} m³. Click to show where it is.`
-                        : 'Click to show where it is.',
-            });
+        const itemRows = (item) => {
+            const openKey = `${item.group ?? ''}|${item.key}`;
+            const name = element('span', { textContent: itemName(item), title: 'Click to show where it is' });
             name.style.cursor = 'pointer';
             name.addEventListener('click', () => {
-                if (!openItems.delete(item.key)) openItems.add(item.key);
+                if (!openItems.delete(openKey)) openItems.add(openKey);
                 render();
             });
-            const main = row([
-                name,
-                count(owned(item)),
-                count(item.stored),
-                count(item.used),
-                count(item.listed),
-                count(item.making),
-                value(item, 'buy'),
-                value(item, 'sell'),
+            const tier = tierOf(item);
+            const notes = [
+                ui.invGroup !== 'tier' && tier && !/^T\d/.test(itemName(item)) ? `T${tier}` : '',
+                item.kind === 'raw' ? `refines to ${count(item.yields) || 0} m³` : '',
+            ].filter(Boolean);
+            const label = element('td', {}, [name]);
+            if (notes.length && !byPlace) {
+                label.append(element('span', { className: 'muted small', textContent: ` ${notes.join(' · ')}` }));
+            }
+            const main = element('tr', { className: 'item' }, [
+                label,
+                number(element('strong', { textContent: count(item.total) })),
+                ...split.map((field) => number(count(item[field]))),
+                number(money(item, 'buy')),
+                number(money(item, 'sell')),
             ]);
-            if (!openItems.has(item.key)) return [main];
+            if (byPlace || !openItems.has(openKey)) return [main];
             const places = item.places.map(({ place, quantity, quality }) =>
                 element('div', {
                     textContent:
@@ -1078,41 +1159,76 @@
                         (item.kind === 'raw' ? ` at ${((quality ?? 0) * 100).toFixed(1)}%` : ''),
                 })
             );
-            return [main, element('tr', {}, [element('td', { colSpan: 8, className: 'muted' }, places)])];
-        });
+            return [main, element('tr', {}, [element('td', { colSpan: keys.length, className: 'muted detail' }, places)])];
+        };
 
-        const sum = (side) => shown.reduce((total, item) => total + (worth(item, side) ?? 0), 0);
-        const content = [];
-        if (data.prices) {
-            content.push(
-                element('p', {
-                    title:
-                        'Stored and listed goods only, at the prices last seen. Items without a price are left out. ' +
-                        'Buy orders only take so much, so selling everything at once would bring in less.',
-                    textContent:
-                        `Worth ${credits(sum('buy'))} to buyers now, ${credits(sum('sell'))} at the lowest asking ` +
-                        `prices${terms.length ? ' (shown items)' : ''}.`,
-                })
-            );
+        const groupOf = {
+            category: categoryOf,
+            tier: (item) => (tierOf(item) ? `Tier ${tierOf(item)}` : 'No tier'),
+            place: (item) => item.group,
+        }[ui.invGroup];
+        let body = [];
+        if (!groupOf) {
+            body = rows.flatMap(itemRows);
+        } else {
+            const groups = new Map();
+            for (const item of rows) {
+                const group = groupOf(item);
+                if (!groups.has(group)) groups.set(group, []);
+                groups.get(group).push(item);
+            }
+            const rank = (group) => (ui.invGroup === 'category' ? CATEGORIES.indexOf(group) : 0);
+            const names = [...groups.keys()].sort((a, b) => rank(a) - rank(b) || a.localeCompare(b));
+            body = names.flatMap((group) => {
+                const items = groups.get(group);
+                const key = `${ui.invGroup}:${group}`;
+                // A search shows what it found, folded or not
+                const closed = !terms.length && ui.invClosed.includes(key);
+                const value = (side) =>
+                    element('td', {
+                        className: 'number',
+                        textContent: sum(items, side) ? credits(sum(items, side)) : '',
+                    });
+                const head = element('tr', { className: 'group', title: 'Click to fold or unfold this group' }, [
+                    element('td', { colSpan: keys.length - 2 }, [
+                        `${closed ? '▸' : '▾'} ${group} `,
+                        element('span', { className: 'muted', textContent: String(items.length) }),
+                    ]),
+                    value('buy'),
+                    value('sell'),
+                ]);
+                head.addEventListener('click', () =>
+                    setUi({
+                        invClosed: ui.invClosed.includes(key)
+                            ? ui.invClosed.filter((other) => other !== key)
+                            : [...ui.invClosed, key],
+                    })
+                );
+                return [head, ...(closed ? [] : items.flatMap(itemRows))];
+            });
         }
-        if (Number.isFinite(data.mining?.credits)) {
-            content.push(element('p', { textContent: `Credits: ${credits(data.mining.credits)}` }));
-        }
-        content.push(
-            table(
-                [
-                    heading('name', 'Item', 'Name. Click one to see where it is'),
-                    heading('total', 'Total', 'Stored, in use, listed and being made, added together'),
-                    heading('stored', 'Stored', 'In your cargo, in stations, or bought and waiting to be collected'),
-                    heading('used', 'In use', 'Fitted to your ships, and your drones'),
-                    heading('listed', 'Listed', 'In your unsold sell orders'),
-                    heading('making', 'Making', 'Output of jobs you have not collected'),
-                    heading('buy', 'Sell now', 'Credits for your stored and listed amounts at the best buy order'),
-                    heading('sell', 'At ask', 'Credits for your stored and listed amounts at the lowest asking price'),
-                ],
-                rows
-            )
-        );
+
+        const card = (label, value, title) =>
+            element('div', { className: 'card', title }, [
+                element('div', { className: 'muted small', textContent: label }),
+                element('div', { className: 'figure', textContent: value }),
+            ]);
+        const about =
+            'Stored and listed goods only, at the prices last seen. Items without a price are left out. ' +
+            'Orders only take so much, so selling everything at once would bring in less.';
+        const shownWord = terms.length ? ' (shown)' : '';
+        const content = [
+            element('div', { className: 'cards' }, [
+                card('Credits', Number.isFinite(data.mining?.credits) ? credits(data.mining.credits) : '–', 'Your balance'),
+                card(`Sell now${shownWord}`, data.prices ? credits(sum(rows, 'buy')) : '–', `To buy orders. ${about}`),
+                card(`At ask${shownWord}`, data.prices ? credits(sum(rows, 'sell')) : '–', `At asking prices. ${about}`),
+            ]),
+        ];
+        const headings = keys.map(heading);
+        const view = table(headings, body);
+        view.className = 'inventory';
+        content.push(rows.length ? view : element('p', { textContent: 'Nothing matches.' }));
+
         const checked = Object.values(data.stations)
             .filter((station) => station.storage?.length || station.marketAt !== undefined)
             .map((station) => {
@@ -1125,7 +1241,7 @@
             });
         content.push(
             element('p', {
-                className: 'muted',
+                className: 'muted small',
                 textContent:
                     `Checked: ${checked.join('; ') || 'no stations'}. ` +
                     `Prices: ${data.pricesAt ? `${duration(serverNow() - data.pricesAt)} ago` : 'not seen, open the market'}. ` +
@@ -1159,6 +1275,18 @@
         /* Column headings stay put while their table scrolls. A shadow, as collapsed borders do not move with them */
         th { position: sticky; top: 0; background: #15181d; box-shadow: 0 1px 0 #2b313b; }
         h4 { margin: 8px 0 2px; }
+        .small { font-size: 11px; }
+        .cards { display: flex; gap: 6px; margin: 6px 0; }
+        .card { flex: 1; background: #1c2129; border: 1px solid #2b313b; border-radius: 6px; padding: 4px 8px; }
+        .figure { font-size: 15px; font-weight: bold; }
+        .inventory { font-variant-numeric: tabular-nums; }
+        .inventory th:not(:first-child), .number { text-align: right; }
+        .inventory th:first-child, .inventory td:first-child { padding-left: 6px; }
+        .inventory th:last-child, .inventory td:last-child { padding-right: 6px; }
+        .inventory tr.item:hover td { background: #1f252e; }
+        .inventory tr.item td:first-child { padding-left: 18px; }
+        .inventory tr.group td { background: #222a36; font-weight: bold; cursor: pointer; padding-top: 4px; padding-bottom: 4px; }
+        .inventory td.detail { padding-left: 30px; }
         .explained { text-decoration: underline dotted; cursor: help; }
         .status { padding: 2px 6px 4px; border-bottom: 1px solid #2b313b; }
         .muted { color: #8d98a6; font-weight: normal; }
@@ -2618,9 +2746,21 @@
         stationSort.value = ui.stationSort;
         stationSort.addEventListener('change', () => setUi({ stationSort: stationSort.value }));
         const stationFilters = element('div', { className: 'filters' }, [stationSearch, stationSort]);
-        const invSearch = element('input', { type: 'search', placeholder: 'Item', value: ui.invSearch });
+        const invSearch = element('input', { type: 'search', placeholder: 'Item or type', value: ui.invSearch });
         invSearch.addEventListener('input', () => setUi({ invSearch: invSearch.value }));
-        const inventoryFilters = element('div', { className: 'filters' }, [invSearch]);
+        const invGroup = element(
+            'select',
+            { title: 'How to group the list' },
+            [
+                ['category', 'By type'],
+                ['tier', 'By tier'],
+                ['place', 'By place'],
+                ['none', 'No groups'],
+            ].map(([value, textContent]) => element('option', { value, textContent }))
+        );
+        invGroup.value = ui.invGroup;
+        invGroup.addEventListener('change', () => setUi({ invGroup: invGroup.value }));
+        const inventoryFilters = element('div', { className: 'filters' }, [invSearch, invGroup]);
 
         // A shadow root keeps the game's styles and ours apart
         const host = element('div');
