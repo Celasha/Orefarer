@@ -1265,6 +1265,8 @@
         .filters { display: flex; gap: 4px; padding: 4px 6px; }
         .filters input { flex: 1; min-width: 0; }
         /* Tabs run down the side, so adding one never pushes anything onto another line */
+        .panel.collapsed { width: max-content; }
+        .collapsed .title { margin-right: 24px; }
         .main { display: flex; border-top: 1px solid #2b313b; }
         .nav { display: flex; flex-direction: column; gap: 4px; padding: 6px; border-right: 1px solid #2b313b; }
         .nav button { text-align: left; }
@@ -2440,6 +2442,7 @@
         view.filters.hidden = ui.collapsed || ui.tab !== 'asteroids';
         view.stationFilters.hidden = ui.collapsed || ui.tab !== 'stations';
         view.inventoryFilters.hidden = ui.collapsed || ui.tab !== 'inventory';
+        view.panel.className = ui.collapsed ? 'panel collapsed' : 'panel'; // Collapsed, it fits its contents
         view.main.hidden = ui.collapsed;
         view.body.hidden = ui.collapsed;
         const content = { production: productionContent, asteroids: asteroidContent, stations: stationContent, drones: droneContent, craft: craftContent, skills: skillsContent, settings: settingsContent, inventory: inventoryContent };
@@ -2790,7 +2793,7 @@
         }
         document.body.appendChild(host);
 
-        view = { tabs: { production: productionTab, asteroids: asteroidTab, stations: stationTab, drones: droneTab, craft: craftTab, skills: skillTab, settings: settingsTab, inventory: inventoryTab }, toggle, main, filters, stationFilters, inventoryFilters, body, targetBar, targetText, outline, miningBar, host };
+        view = { tabs: { production: productionTab, asteroids: asteroidTab, stations: stationTab, drones: droneTab, craft: craftTab, skills: skillTab, settings: settingsTab, inventory: inventoryTab }, panel, toggle, main, filters, stationFilters, inventoryFilters, body, targetBar, targetText, outline, miningBar, host };
         place(panel);
         makeMovable(panel, bar);
         window.addEventListener('resize', () => place(panel));
