@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Orefarer Tracker
 // @namespace    orefarer-tools
-// @version      1.5.0
+// @version      1.5.1
 // @description  Tracks your production jobs and asteroid deposits, and plans drone hauling. Sends nothing to the game. Optionally presses max in the refine dialog (off by default).
 // @author       Celasha and Claude, thank you to Bromancing_Llama, creator of the Orefarer Tools wiki and calculators
 // @license      CC-BY-NC-SA-4.0
@@ -275,6 +275,7 @@
         countReady: true, // Count market goods waiting to be collected as yours
         countListed: true, // Count goods you have listed for sale as yours
         showAlloys: true, // Alloy deposits on the Asteroids tab
+        hideTimeUntilFull: false, // Hide the game's own figure while drones keep up
         lastTab: 'production', // Where the cogwheel goes back to
     });
     const openItems = new Set(); // Inventory rows showing where the item is
@@ -1394,6 +1395,13 @@
                 'Show alloy deposits',
                 'Adds a row wherever an asteroid has both metals of an alloy. No alloy laser is needed to see them.'
             ),
+            element('h4', { textContent: 'Mining' }),
+            setting(
+                'hideTimeUntilFull',
+                "Hide the game's time until full while drones keep up",
+                'Only while you are mining something your launched drones can carry off as fast as you dig it. ' +
+                    "The game's figure does not count them."
+            ),
             element('h4', { textContent: 'Game dialogs' }),
             setting(
                 'autoMax',
@@ -2166,14 +2174,19 @@
         const lines = [];
         if (asteroid) {
             const [first] = outlook.causes;
-            lines.push(`∞ Runs out in ${duration(asteroid.stops)}`);
+            lines.push(`∞ Runs out in ~${duration(asteroid.stops)}`);
             if (first !== asteroid) lines.push(`Stops sooner: ${first.name} in ${duration(first.stops)}`);
         }
+        // The game's figure does not count drones. Put back as soon as ours is not there to replace it
+        const full = [...box.querySelectorAll(':scope > span:not([data-orefarer-note])')].find((span) =>
+            span.textContent.startsWith('Time until full')
+        );
+        if (full) full.style.display = ui.hideTimeUntilFull && lines.length ? 'none' : '';
         note(
             box,
             lines.join('\n'),
             '∞ = nonstop: your drones carry ore away as fast as you mine it, so your hold does not fill. ' +
-                'The time is until the asteroid has none of this ore left. ' +
+                '~ means about: the time until the asteroid has none of this ore left, at the current rate. ' +
                 "The game's own time until full does not count them. Estimated by the tracker.",
             // Its own row, and contain stops it widening the game's box
             'flex-basis:100%;contain:inline-size;white-space:pre-line'
