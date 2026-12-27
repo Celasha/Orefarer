@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Orefarer Tracker
 // @namespace    orefarer-tools
-// @version      1.1.0
+// @version      1.1.1
 // @description  Tracks your production jobs and asteroid deposits, and plans drone hauling. Sends nothing to the game. Optionally presses max in the refine dialog (off by default).
 // @author       Celasha and Claude, thank you to Bromancing_Llama, creator of the Orefarer Tools wiki and calculators
 // @license      CC-BY-NC-SA-4.0
@@ -1684,6 +1684,8 @@
         view.body.hidden = ui.collapsed;
         const content = { production: productionContent, asteroids: asteroidContent, stations: stationContent, drones: droneContent, craft: craftContent };
         view.body.replaceChildren(...(content[ui.tab] ?? productionContent)());
+        const { host } = view;
+        if (!host.shadowRoot?.activeElement) host.removeAttribute('role');
         showMining();
     }
 
@@ -1969,13 +1971,18 @@
         const outline = element('div', { className: 'outline', hidden: true });
         host.attachShadow({ mode: 'open' }).append(element('style', { textContent: STYLE }), panel, outline);
         host.setAttribute('data-orefarer-tracker', '');
-        // Typing in the search box must not trigger game shortcuts
+        // The game skips its shortcuts for keys from a text field, but from outside the shadow root it only sees the
+        // host. It reads keys before we could stop them, so the host says it is a text box while one of ours has focus.
+        panel.addEventListener('focusin', (event) => {
+            if (event.target.matches('input, select, textarea')) host.setAttribute('role', 'textbox');
+        });
+        panel.addEventListener('focusout', () => host.removeAttribute('role'));
         for (const type of ['keydown', 'keyup', 'keypress']) {
             host.addEventListener(type, (event) => event.stopPropagation());
         }
         document.body.appendChild(host);
 
-        view = { tabs: { production: productionTab, asteroids: asteroidTab, stations: stationTab, drones: droneTab, craft: craftTab }, toggle, filters, stationFilters, body, targetBar, targetText, outline, miningBar };
+        view = { tabs: { production: productionTab, asteroids: asteroidTab, stations: stationTab, drones: droneTab, craft: craftTab }, toggle, filters, stationFilters, body, targetBar, targetText, outline, miningBar, host };
         place(panel);
         makeMovable(panel, bar);
         window.addEventListener('resize', () => place(panel));
