@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Orefarer Tracker
 // @namespace    orefarer-tools
-// @version      1.3.0
+// @version      1.3.1
 // @description  Tracks your production jobs and asteroid deposits, and plans drone hauling. Sends nothing to the game. Optionally presses max in the refine dialog (off by default).
 // @author       Celasha and Claude, thank you to Bromancing_Llama, creator of the Orefarer Tools wiki and calculators
 // @license      CC-BY-NC-SA-4.0
@@ -936,6 +936,8 @@
         .body { max-height: 50vh; overflow: auto; padding: 0 6px 6px; }
         table { width: 100%; border-collapse: collapse; }
         th, td { text-align: left; padding: 2px 6px 2px 0; border-bottom: 1px solid #2b313b; }
+        /* Column headings stay put while their table scrolls. A shadow, as collapsed borders do not move with them */
+        th { position: sticky; top: 0; background: #15181d; box-shadow: 0 1px 0 #2b313b; }
         h4 { margin: 8px 0 2px; }
         .explained { text-decoration: underline dotted; cursor: help; }
         .status { padding: 2px 6px 4px; border-bottom: 1px solid #2b313b; }
