@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Orefarer Tracker
 // @namespace    orefarer-tools
-// @version      1.4.0
+// @version      1.4.1
 // @description  Tracks your production jobs and asteroid deposits, and plans drone hauling. Sends nothing to the game. Optionally presses max in the refine dialog (off by default).
 // @author       Celasha and Claude, thank you to Bromancing_Llama, creator of the Orefarer Tools wiki and calculators
 // @license      CC-BY-NC-SA-4.0
@@ -1480,9 +1480,11 @@
      * Break an item down into the jobs to run and the refined materials to find, using up what you hold.
      * The item asked for is always built; only its parts are taken from stock.
      */
-    function craftPlan(item, quantity) {
-        const { held, where, places, skipped } = stock();
-        const made = producing();
+    function craftPlan(item, quantity, fromScratch = false) {
+        const { where, places, skipped, ...owned } = stock();
+        // From scratch is the same plan with nothing in hand and nothing in production
+        const held = fromScratch ? { printed: {}, refined: {}, ore: {} } : owned.held;
+        const made = fromScratch ? { printed: {}, refined: {}, jobs: {} } : producing();
         // Order parts so each is handled after everything that uses it
         const order = [];
         const visited = new Set();
@@ -1504,7 +1506,8 @@
             const coming = made.printed[id] ?? 0;
             const used = id === item ? 0 : Math.min(needed, Math.floor(have + coming));
             const make = needed - used;
-            if (needed) jobs.push({ id, kind, have, coming, make, seconds: seconds * make });
+            const fromJobs = Math.max(0, used - Math.floor(have)); // Parts this build is waiting on
+            if (needed) jobs.push({ id, kind, needed, have, coming, fromJobs, make, seconds: seconds * make });
             for (const [input, amount] of Object.entries(inputs)) {
                 const into = RECIPES[input] ? wanted : materials;
                 into[input] = (into[input] ?? 0) + amount * make;
@@ -1530,6 +1533,24 @@
         }
         // Parts are listed in the order to make them
         return { jobs: jobs.reverse(), materials: rows, places, where, made, skipped };
+    }
+
+    /** Seconds until the jobs already running have made the parts of one kind that a plan counts on */
+    function waitingOn(plan, part, speeds) {
+        const running = (plan.made.jobs[part.id] ?? [])
+            .filter((job) => job.kind !== 'refine')
+            .sort((a, b) => (a.completesAt ?? Infinity) - (b.completesAt ?? Infinity));
+        let wanted = part.fromJobs;
+        let total = 0;
+        for (const job of running) {
+            if (wanted <= 0) break;
+            wanted -= Number(job.amount);
+            total +=
+                job.completesAt === null // Queued, so it has all of its time to run
+                    ? (RECIPES[part.id][1] * Number(job.amount)) / speeds[part.kind]
+                    : Math.max(0, job.completesAt - serverNow());
+        }
+        return total;
     }
 
     /** Where to mine a material, from the asteroids seen so far */
@@ -1585,10 +1606,13 @@
 
         const plan = craftPlan(ui.craftItem, ui.craftQty);
         const { multipliers = {} } = data.mining ?? {};
-        const work = (kind, speed) =>
-            plan.jobs.filter((job) => job.kind === kind).reduce((sum, job) => sum + job.seconds, 0) / (speed ?? 1);
-        const printing = work('p', multipliers.printingSpeed);
-        const fabricating = work('f', multipliers.fabricationSpeed);
+        const speeds = { p: multipliers.printingSpeed ?? 1, f: multipliers.fabricationSpeed ?? 1 };
+        const work = (jobs, kind) =>
+            jobs.filter((job) => job.kind === kind).reduce((sum, job) => sum + job.seconds, 0) / speeds[kind];
+        const printing = work(plan.jobs, 'p');
+        const fabricating = work(plan.jobs, 'f');
+        const scratch = craftPlan(ui.craftItem, ui.craftQty, true).jobs;
+        const total = work(scratch, 'p') + work(scratch, 'f');
         // What you hold, with anything still in production in parentheses. Hovering says where it is.
         const holding = (id, type, total, coming) =>
             element('span', {
@@ -1596,17 +1620,37 @@
                 textContent: coming > 0 ? `${amount(total)} (+${amount(coming)})` : amount(total),
                 title: whereabouts(id, type, plan.where, plan.made, plan.skipped),
             });
+        const waiting = () => plan.jobs.reduce((sum, part) => sum + waitingOn(plan, part, speeds), 0);
+        // Remaining and total for one row of the jobs table
+        const jobTime = (part) =>
+            timed('span', (node) => {
+                const left = part.seconds / speeds[part.kind] + waitingOn(plan, part, speeds);
+                const whole = scratch.find((other) => other.id === part.id)?.seconds ?? 0;
+                node.textContent = `${left > 0 ? duration(left) : 'done'} / ${duration(whole / speeds[part.kind])}`;
+                node.className = left > 0 ? '' : 'ready';
+            });
+        const heading = timed('h4', (node) => {
+            const left = printing + fabricating + waiting();
+            node.textContent = `Build time: ${duration(left)} remaining / ${duration(total)} total`;
+        });
+        heading.title =
+            'Remaining: the jobs still to start, plus the time left on running jobs whose parts this needs. ' +
+            'Total: making every part from nothing. Jobs are counted one after another; refining and flying are not included.';
         content.push(
-            element('h4', {
-                textContent: `Build time: ${duration(printing + fabricating)}`,
-                title: 'All the print and fabricate jobs added together, run one after another. Refining and flying are not included.',
-            }),
-            element('div', {
-                className: 'muted',
-                textContent: `Printing ${duration(printing)} · Fabricating ${duration(fabricating)}`,
+            heading,
+            timed('div', (node) => {
+                node.className = 'muted';
+                node.textContent =
+                    `To start: printing ${duration(printing)}, fabricating ${duration(fabricating)} · ` +
+                    `Running jobs: ${duration(waiting())}`;
             }),
             element('h4', { textContent: 'Materials (refined m³)' }),
-            table(
+            !plan.materials.length
+                ? element('p', {
+                      className: 'ready',
+                      textContent: 'None needed: the parts are already made or in production.',
+                  })
+                : table(
                 [
                     'Material',
                     'Need',
@@ -1626,13 +1670,22 @@
             ),
             element('h4', { textContent: 'Jobs, in order' }),
             table(
-                ['Item', ['Type', 'Printed or fabricated'], ['Make', 'How many are still to be made'], 'Have'],
+                [
+                    'Item',
+                    ['Type', 'Printed or fabricated'],
+                    ['Need', 'How many this build uses'],
+                    ['Make', 'How many are still to be made'],
+                    'Have',
+                    ['Time', 'Remaining / total. Remaining counts running jobs this needs; total is making them all from nothing'],
+                ],
                 plan.jobs.map((job) =>
                     row([
                         words(job.id),
                         job.kind === 'p' ? 'Print' : 'Fabricate',
+                        String(job.needed),
                         String(job.make),
                         holding(job.id, 'printed', job.have, job.coming),
+                        jobTime(job),
                     ])
                 )
             ),
