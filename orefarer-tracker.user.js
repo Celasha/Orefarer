@@ -1,0 +1,1897 @@
+// ==UserScript==
+// @name         Orefarer Tracker
+// @namespace    orefarer-tools
+// @version      1.0.0
+// @description  Tracks your production jobs and asteroid deposits, and plans drone hauling. Sends nothing to the game. Optionally presses max in the refine dialog (off by default).
+// @author       Celasha and Claude, thank you to Bromancing_Llama, creator of the Orefarer Tools wiki and calculators
+// @license      CC-BY-NC-SA-4.0
+// @match        https://play.orefarer.space/*
+// @run-at       document-start
+// @grant        none
+// ==/UserScript==
+
+/*
+ * Thanks
+ *
+ * Bromancing_Llama created the Orefarer Tools community wiki and its calculators:
+ * https://bromancing.github.io/Orefarer-Tools-wiki/
+ * His "infinite mining / sustainable drone hauling" calculator was the basis for the Drones tab.
+ */
+
+(function () {
+    'use strict';
+
+    const DATA_KEY = 'orefarerTracker.data';
+    const UI_KEY = 'orefarerTracker.ui';
+    const SERVICES = { refiners: 'Refine', '3d_printers': 'Print', factories: 'Fabricate' };
+    // Refined materials made from other refined materials: m³ of each input for one m³ of output
+    const REFINED_FROM = {
+        steel: { iron: 2.5, carbon: 0.5 },
+        titanium_steel: { iron: 2.5, carbon: 0.75, titanium: 0.75 },
+        fuel: { water: 5 },
+    };
+    // Alloys that can only be mined, with an alloy laser, and then refined
+    const MINED_ALLOYS = {
+        bronze: 'copper and tin',
+        cupronickel: 'copper and nickel',
+        invar: 'iron and nickel',
+        silicarb: 'silicon and carbon',
+    };
+    // RECIPES START (written by tools/build-recipes.py)
+    const RECIPES = {
+        actuator: ["p",240,{"iron":2.0,"copper":1.0,"carbon":1.0}],
+        airlock: ["f",1800,{"hull_panel":2.0,"pressure_vessel":2.0,"actuator":2.0,"circuit_board":1.0,"wiring_bundle":1.0}],
+        auxiliary_fuel_tank_t1: ["f",86400,{"hull_panel":10.0,"structural_frame":10.0,"titanium_brace":10.0,"composite_panel":5.0,"actuator":5.0}],
+        auxiliary_fuel_tank_t2: ["f",172800,{"hull_panel":20.0,"steel_frame":20.0,"titanium_brace":20.0,"composite_panel":10.0,"actuator":10.0}],
+        auxiliary_fuel_tank_t3: ["f",259200,{"hull_panel":30.0,"titanium_steel_frame":30.0,"titanium_brace":30.0,"composite_panel":15.0,"actuator":15.0}],
+        auxiliary_fuel_tank_t4: ["f",345600,{"silicarb_casing":40.0,"titanium_steel_frame":40.0,"pressure_vessel":40.0,"ceramic_liner":20.0,"heat_sink":10.0,"wiring_bundle":20.0}],
+        bronze_bee: ["f",28800,{"silicarb_casing":4.0,"titanium_steel_frame":4.0,"precision_servo":4.0,"drone_drive_assembly":2.0,"wiring_bundle":4.0,"gold_plated_circuit_board":4.0,"heat_sink":2.0,"sensor_array":2.0,"veyran_bronze_laser":1.0}],
+        carbon_bee: ["f",28800,{"silicarb_casing":4.0,"titanium_steel_frame":4.0,"precision_servo":4.0,"drone_drive_assembly":2.0,"wiring_bundle":4.0,"gold_plated_circuit_board":4.0,"heat_sink":2.0,"sensor_array":2.0,"carbon_mining_laser_t3":1.0}],
+        carbon_fiber_hull_frame: ["p",600,{"titanium":4.0,"carbon":6.0}],
+        carbon_laser_head: ["p",900,{"carbon":10.0,"iron":5.0}],
+        carbon_mining_laser: ["f",5400,{"structural_frame":2.0,"wiring_bundle":2.0,"circuit_board":2.0,"heat_sink":2.0,"carbon_laser_head":2.0}],
+        carbon_mining_laser_t2: ["f",21600,{"steel_frame":3.0,"wiring_bundle":3.0,"silver_plated_circuit_board":3.0,"heat_sink":3.0,"carbon_laser_head":3.0,"carbon_mining_laser":1.0}],
+        carbon_mining_laser_t3: ["f",43200,{"titanium_steel_frame":5.0,"wiring_bundle":5.0,"gold_plated_circuit_board":5.0,"heat_sink":5.0,"carbon_laser_head":5.0,"carbon_mining_laser_t2":1.0}],
+        carbon_mining_laser_t4: ["f",54000,{"titanium_steel_frame":5.0,"wiring_bundle":5.0,"gold_plated_circuit_board":5.0,"heat_sink":5.0,"carbon_laser_head":5.0,"silicarb_casing":1.0,"precision_servo":1.0,"carbon_mining_laser_t3":1.0}],
+        cargo_expansion_t1: ["f",300,{"structural_frame":3.0,"hull_panel":2.0}],
+        cargo_expansion_t2: ["f",43200,{"hull_panel":20.0,"titanium_brace":20.0,"composite_panel":10.0,"actuator":10.0}],
+        cargo_expansion_t3: ["f",259200,{"hull_panel":30.0,"titanium_steel_frame":30.0,"titanium_brace":30.0,"composite_panel":15.0,"actuator":15.0}],
+        cargo_expansion_t4: ["f",345600,{"silicarb_casing":50.0,"titanium_steel_frame":50.0,"precision_servo":40.0,"wiring_bundle":20.0}],
+        ceramic_liner: ["p",300,{"silicon":3.0,"carbon":2.0}],
+        chemical_fuel_cartridge: ["p",330,{"fuel":10.0,"carbon":1.0}],
+        circuit_board: ["p",180,{"silicon":2.0,"copper":1.0}],
+        composite_panel: ["p",360,{"carbon":4.0,"iron":2.0}],
+        copper_bee: ["f",28800,{"silicarb_casing":4.0,"titanium_steel_frame":4.0,"precision_servo":4.0,"drone_drive_assembly":2.0,"wiring_bundle":4.0,"gold_plated_circuit_board":4.0,"heat_sink":2.0,"sensor_array":2.0,"copper_mining_laser_t3":1.0}],
+        copper_laser_head: ["p",900,{"copper":11.0,"iron":4.0}],
+        copper_mining_laser: ["f",4500,{"structural_frame":2.0,"wiring_bundle":2.0,"circuit_board":2.0,"heat_sink":2.0,"copper_laser_head":2.0}],
+        copper_mining_laser_t2: ["f",18000,{"steel_frame":3.0,"wiring_bundle":3.0,"silver_plated_circuit_board":3.0,"heat_sink":3.0,"copper_laser_head":3.0,"copper_mining_laser":1.0}],
+        copper_mining_laser_t3: ["f",36000,{"titanium_steel_frame":4.0,"wiring_bundle":4.0,"gold_plated_circuit_board":4.0,"heat_sink":4.0,"copper_laser_head":4.0,"copper_mining_laser_t2":1.0}],
+        copper_mining_laser_t4: ["f",45000,{"titanium_steel_frame":4.0,"wiring_bundle":4.0,"gold_plated_circuit_board":4.0,"heat_sink":4.0,"copper_laser_head":4.0,"silicarb_casing":1.0,"precision_servo":1.0,"copper_mining_laser_t3":1.0}],
+        cupronickel_bee: ["f",28800,{"silicarb_casing":4.0,"titanium_steel_frame":4.0,"precision_servo":4.0,"drone_drive_assembly":2.0,"wiring_bundle":4.0,"gold_plated_circuit_board":4.0,"heat_sink":2.0,"sensor_array":2.0,"veyran_cupronickel_laser":1.0}],
+        drone_bay_t1_1: ["f",21600,{"structural_frame":1.0,"wiring_bundle":1.0,"circuit_board":1.0,"actuator":1.0}],
+        drone_bay_t1_2: ["f",21600,{"structural_frame":3.0,"wiring_bundle":3.0,"circuit_board":3.0,"actuator":3.0,"drone_bay_t1_1":1.0}],
+        drone_bay_t2_1: ["f",21600,{"steel_frame":2.0,"wiring_bundle":2.0,"silver_plated_circuit_board":2.0,"actuator":2.0,"titanium_brace":2.0,"sensor_array":2.0,"drone_bay_t1_2":1.0}],
+        drone_bay_t2_2: ["f",21600,{"steel_frame":6.0,"wiring_bundle":6.0,"silver_plated_circuit_board":6.0,"actuator":6.0,"titanium_brace":6.0,"sensor_array":6.0,"drone_bay_t2_1":1.0}],
+        drone_bay_t3_1: ["f",21600,{"titanium_steel_frame":3.0,"wiring_bundle":3.0,"gold_plated_circuit_board":3.0,"actuator":3.0,"titanium_brace":3.0,"sensor_array":3.0,"radiation_shield":3.0,"composite_panel":3.0,"drone_bay_t2_2":1.0}],
+        drone_bay_t3_2: ["f",21600,{"titanium_steel_frame":9.0,"wiring_bundle":9.0,"gold_plated_circuit_board":9.0,"actuator":9.0,"titanium_brace":9.0,"sensor_array":9.0,"radiation_shield":9.0,"composite_panel":9.0,"drone_bay_t3_1":1.0}],
+        drone_bay_t4_1: ["f",27000,{"titanium_steel_frame":3.0,"wiring_bundle":3.0,"gold_plated_circuit_board":3.0,"actuator":3.0,"titanium_brace":3.0,"sensor_array":3.0,"radiation_shield":3.0,"composite_panel":3.0,"silicarb_casing":1.0,"precision_servo":1.0,"drone_bay_t3_2":1.0}],
+        drone_bay_t4_2: ["f",27000,{"titanium_steel_frame":9.0,"wiring_bundle":9.0,"gold_plated_circuit_board":9.0,"actuator":9.0,"titanium_brace":9.0,"sensor_array":9.0,"radiation_shield":9.0,"composite_panel":9.0,"silicarb_casing":1.0,"precision_servo":1.0,"drone_bay_t4_1":1.0}],
+        drone_design_package_t1: ["p",120,{"copper":1.0,"silicon":1.0}],
+        drone_design_package_t2: ["p",360,{"steel":1.0,"copper":2.0,"silicon":2.0,"silver":1.0}],
+        drone_design_package_t3: ["p",1440,{"titanium_steel":6.0,"copper":6.0,"silicon":8.0,"gold":4.0}],
+        drone_design_package_t4: ["p",3600,{"titanium_steel":15.0,"silicarb":15.0,"bronze":10.0,"invar":6.0,"cupronickel":6.0,"silicon":6.0,"gold":2.0}],
+        drone_drive_assembly: ["p",420,{"cupronickel":3.0,"titanium":2.0,"silicon":1.0,"carbon":1.0}],
+        dust_collector: ["f",60,{"structural_frame":1.0,"wiring_bundle":1.0}],
+        dust_collector_t2: ["f",900,{"steel_frame":3.0,"wiring_bundle":3.0,"circuit_board":2.0,"dust_collector":1.0}],
+        dust_collector_t3: ["f",3600,{"titanium_steel_frame":5.0,"wiring_bundle":6.0,"silver_plated_circuit_board":3.0,"precision_servo":2.0,"dust_collector_t2":1.0}],
+        dust_collector_t4: ["f",14400,{"titanium_steel_frame":10.0,"wiring_bundle":12.0,"gold_plated_circuit_board":5.0,"precision_servo":6.0,"sensor_array":4.0,"dust_collector_t3":1.0}],
+        engine_t1_2: ["f",21600,{"structural_frame":3.0,"wiring_bundle":3.0,"circuit_board":3.0,"pressure_vessel":3.0,"heat_sink":3.0}],
+        engine_t2_2: ["f",43200,{"steel_frame":6.0,"wiring_bundle":6.0,"silver_plated_circuit_board":6.0,"pressure_vessel":6.0,"heat_sink":6.0,"titanium_brace":6.0,"sensor_array":6.0,"engine_t1_2":1.0}],
+        engine_t3_2: ["f",86400,{"titanium_steel_frame":9.0,"wiring_bundle":9.0,"gold_plated_circuit_board":9.0,"pressure_vessel":9.0,"heat_sink":9.0,"titanium_brace":9.0,"sensor_array":9.0,"radiation_shield":9.0,"composite_panel":9.0,"engine_t2_2":1.0}],
+        engine_t4_2: ["f",108000,{"titanium_steel_frame":9.0,"wiring_bundle":9.0,"gold_plated_circuit_board":9.0,"pressure_vessel":9.0,"heat_sink":9.0,"titanium_brace":9.0,"sensor_array":9.0,"radiation_shield":9.0,"composite_panel":9.0,"silicarb_casing":1.0,"precision_servo":1.0,"engine_t3_2":1.0}],
+        fabrication_arm: ["f",1800,{"structural_frame":2.0,"actuator":4.0,"circuit_board":2.0,"wiring_bundle":1.0,"titanium_brace":1.0,"gold_plated_circuit_board":1.0}],
+        fuel_cartridge: ["p",360,{"uranium":1.0,"carbon":1.0}],
+        fueled_engine_design_package_t1: ["p",660,{"copper":11.0,"silicon":11.0}],
+        fueled_engine_design_package_t2: ["p",2280,{"tin":5.0,"nickel":5.0,"steel":11.0,"copper":22.0,"silicon":22.0,"silver":11.0}],
+        fueled_engine_design_package_t3: ["p",6690,{"tin":10.0,"nickel":10.0,"titanium_steel":51.0,"copper":51.0,"silicon":67.0,"gold":34.0}],
+        fueled_engine_design_package_t4: ["p",14100,{"tin":20.0,"nickel":20.0,"titanium_steel":107.0,"silicarb":107.0,"bronze":72.0,"invar":43.0,"cupronickel":43.0,"silicon":43.0,"gold":15.0}],
+        fueled_laser_design_package_t1: ["p",120,{"copper":1.0,"silicon":1.0}],
+        fueled_laser_design_package_t2: ["p",960,{"tin":5.0,"nickel":5.0,"steel":1.0,"copper":2.0,"silicon":2.0,"silver":1.0}],
+        fueled_laser_design_package_t3: ["p",2640,{"tin":10.0,"nickel":10.0,"titanium_steel":6.0,"copper":6.0,"silicon":8.0,"gold":4.0}],
+        fueled_laser_design_package_t4: ["p",6000,{"tin":20.0,"nickel":20.0,"titanium_steel":15.0,"silicarb":15.0,"bronze":10.0,"invar":6.0,"cupronickel":6.0,"silicon":6.0,"gold":2.0}],
+        gold_bee: ["f",28800,{"silicarb_casing":4.0,"titanium_steel_frame":4.0,"precision_servo":4.0,"drone_drive_assembly":2.0,"wiring_bundle":4.0,"gold_plated_circuit_board":4.0,"heat_sink":2.0,"sensor_array":2.0,"gold_mining_laser_t3":1.0}],
+        gold_laser_head: ["p",900,{"gold":7.0,"copper":5.0,"silicon":3.0}],
+        gold_mining_laser: ["f",9000,{"structural_frame":3.0,"wiring_bundle":3.0,"circuit_board":3.0,"heat_sink":3.0,"gold_laser_head":3.0}],
+        gold_mining_laser_t2: ["f",36000,{"steel_frame":5.0,"wiring_bundle":5.0,"silver_plated_circuit_board":5.0,"heat_sink":5.0,"gold_laser_head":5.0,"gold_mining_laser":1.0}],
+        gold_mining_laser_t3: ["f",72000,{"titanium_steel_frame":8.0,"wiring_bundle":8.0,"gold_plated_circuit_board":8.0,"heat_sink":8.0,"gold_laser_head":8.0,"gold_mining_laser_t2":1.0}],
+        gold_mining_laser_t4: ["f",90000,{"titanium_steel_frame":8.0,"wiring_bundle":8.0,"gold_plated_circuit_board":8.0,"heat_sink":8.0,"gold_laser_head":8.0,"silicarb_casing":1.0,"precision_servo":1.0,"gold_mining_laser_t3":1.0}],
+        gold_plated_circuit_board: ["p",480,{"silicon":4.0,"copper":2.0,"gold":2.0}],
+        habitat_module: ["f",1800,{"hull_panel":3.0,"steel_frame":2.0,"composite_panel":2.0,"pressure_vessel":2.0,"wiring_bundle":1.0,"silver_plated_circuit_board":1.0}],
+        hauling_drone_t1_capacity: ["f",7200,{"structural_frame":1.0,"wiring_bundle":1.0,"circuit_board":1.0,"actuator":1.0}],
+        hauling_drone_t1_speed: ["f",7200,{"structural_frame":1.0,"wiring_bundle":1.0,"circuit_board":1.0,"actuator":1.0}],
+        hauling_drone_t2_capacity: ["f",14400,{"steel_frame":2.0,"wiring_bundle":2.0,"silver_plated_circuit_board":2.0,"actuator":2.0,"titanium_brace":2.0,"sensor_array":2.0,"hauling_drone_t1_capacity":1.0}],
+        hauling_drone_t2_speed: ["f",14400,{"steel_frame":2.0,"wiring_bundle":2.0,"silver_plated_circuit_board":2.0,"actuator":2.0,"titanium_brace":2.0,"sensor_array":2.0,"hauling_drone_t1_speed":1.0}],
+        hauling_drone_t3_capacity: ["f",28800,{"titanium_steel_frame":3.0,"wiring_bundle":3.0,"gold_plated_circuit_board":3.0,"actuator":3.0,"titanium_brace":3.0,"sensor_array":3.0,"radiation_shield":3.0,"composite_panel":3.0,"hauling_drone_t2_capacity":1.0}],
+        hauling_drone_t3_speed: ["f",28800,{"titanium_steel_frame":3.0,"wiring_bundle":3.0,"gold_plated_circuit_board":3.0,"actuator":3.0,"titanium_brace":3.0,"sensor_array":3.0,"radiation_shield":3.0,"composite_panel":3.0,"hauling_drone_t2_speed":1.0}],
+        heat_exchanger: ["p",480,{"cupronickel":4.0,"copper":2.0,"titanium":2.0}],
+        heat_sink: ["p",240,{"iron":2.0,"copper":2.0}],
+        hull_panel: ["p",600,{"iron":8.0,"carbon":2.0}],
+        invar_bee: ["f",28800,{"silicarb_casing":4.0,"titanium_steel_frame":4.0,"precision_servo":4.0,"drone_drive_assembly":2.0,"wiring_bundle":4.0,"gold_plated_circuit_board":4.0,"heat_sink":2.0,"sensor_array":2.0,"veyran_invar_laser":1.0}],
+        iron_bee: ["f",28800,{"silicarb_casing":4.0,"titanium_steel_frame":4.0,"precision_servo":4.0,"drone_drive_assembly":2.0,"wiring_bundle":4.0,"gold_plated_circuit_board":4.0,"heat_sink":2.0,"sensor_array":2.0,"iron_mining_laser_t3":1.0}],
+        iron_laser_head: ["p",900,{"iron":12.0,"copper":3.0}],
+        iron_mining_laser: ["f",3600,{"structural_frame":1.0,"wiring_bundle":1.0,"circuit_board":1.0,"heat_sink":1.0,"iron_laser_head":1.0}],
+        iron_mining_laser_t2: ["f",14400,{"steel_frame":2.0,"wiring_bundle":2.0,"silver_plated_circuit_board":2.0,"heat_sink":2.0,"iron_laser_head":2.0,"iron_mining_laser":1.0}],
+        iron_mining_laser_t3: ["f",28800,{"titanium_steel_frame":3.0,"wiring_bundle":3.0,"gold_plated_circuit_board":3.0,"heat_sink":3.0,"iron_laser_head":3.0,"iron_mining_laser_t2":1.0}],
+        iron_mining_laser_t4: ["f",36000,{"titanium_steel_frame":3.0,"wiring_bundle":3.0,"gold_plated_circuit_board":3.0,"heat_sink":3.0,"iron_laser_head":3.0,"silicarb_casing":1.0,"precision_servo":1.0,"iron_mining_laser_t3":1.0}],
+        magnetic_pulse_coil: ["p",540,{"copper":4.0,"titanium":3.0,"silicon":2.0}],
+        nickel_bee: ["f",28800,{"silicarb_casing":4.0,"titanium_steel_frame":4.0,"precision_servo":4.0,"drone_drive_assembly":2.0,"wiring_bundle":4.0,"gold_plated_circuit_board":4.0,"heat_sink":2.0,"sensor_array":2.0,"nickel_mining_laser_t3":1.0}],
+        nickel_laser_head: ["p",900,{"copper":4.0,"silicon":3.0,"iron":7.5,"uranium":0.5}],
+        nickel_mining_laser_t2: ["f",28800,{"steel_frame":4.0,"wiring_bundle":4.0,"silver_plated_circuit_board":4.0,"heat_sink":4.0,"nickel_laser_head":4.0,"iron_mining_laser":1.0}],
+        nickel_mining_laser_t3: ["f",57600,{"titanium_steel_frame":6.0,"wiring_bundle":6.0,"gold_plated_circuit_board":6.0,"heat_sink":6.0,"nickel_laser_head":6.0,"nickel_mining_laser_t2":1.0}],
+        nickel_mining_laser_t4: ["f",72000,{"titanium_steel_frame":6.0,"wiring_bundle":6.0,"gold_plated_circuit_board":6.0,"heat_sink":6.0,"nickel_laser_head":6.0,"silicarb_casing":1.0,"precision_servo":1.0,"nickel_mining_laser_t3":1.0}],
+        orbital_camera_assembly: ["f",1800,{"structural_frame":2.0,"sensor_array":3.0,"circuit_board":2.0,"wiring_bundle":1.0,"composite_panel":1.0,"actuator":2.0,"gold_plated_circuit_board":1.0}],
+        power_core: ["f",1800,{"silicarb_casing":2.0,"pressure_vessel":2.0,"radiation_shield":2.0,"heat_exchanger":2.0,"power_regulator":1.0,"precision_servo":1.0,"wiring_bundle":2.0,"gold_plated_circuit_board":1.0}],
+        power_regulator: ["p",420,{"invar":3.0,"copper":2.0,"silicon":2.0}],
+        precision_servo: ["p",360,{"bronze":3.0,"invar":2.0,"copper":1.0}],
+        pressure_vessel: ["p",360,{"iron":4.0,"titanium":2.0}],
+        printing_assembly: ["f",1800,{"structural_frame":2.0,"actuator":3.0,"circuit_board":2.0,"wiring_bundle":2.0,"heat_sink":1.0,"gold_plated_circuit_board":1.0}],
+        radar_assembly: ["f",1800,{"structural_frame":2.0,"sensor_array":3.0,"circuit_board":2.0,"wiring_bundle":2.0,"radiation_shield":1.0,"heat_sink":1.0,"silver_plated_circuit_board":1.0}],
+        radiation_shield: ["p",480,{"iron":3.0,"titanium":2.0,"carbon":3.0}],
+        radio_receiver: ["f",1800,{"gold_plated_circuit_board":2.0,"structural_frame":2.0,"composite_panel":2.0,"sensor_array":3.0,"actuator":1.0,"wiring_bundle":2.0}],
+        radio_transmitter: ["f",1800,{"gold_plated_circuit_board":2.0,"structural_frame":2.0,"composite_panel":1.0,"magnetic_pulse_coil":3.0,"wiring_bundle":2.0,"heat_sink":2.0}],
+        refinery_core: ["f",1800,{"pressure_vessel":3.0,"ceramic_liner":3.0,"heat_sink":2.0,"structural_frame":1.0,"circuit_board":1.0,"gold_plated_circuit_board":1.0}],
+        sensor_array: ["p",150,{"silicon":1.0,"copper":1.0,"gold":0.5}],
+        ship_design_package_t1: ["p",360,{"iron":2.0,"copper":1.0,"silicon":2.0,"carbon":1.0}],
+        ship_design_package_t2: ["p",1440,{"steel":6.0,"copper":6.0,"silicon":8.0,"silver":4.0}],
+        ship_design_package_t3: ["p",5760,{"titanium_steel":24.0,"copper":24.0,"silicon":32.0,"gold":16.0}],
+        ship_design_package_t4: ["p",14400,{"titanium_steel":60.0,"silicarb":60.0,"bronze":40.0,"invar":24.0,"cupronickel":24.0,"silicon":24.0,"gold":8.0}],
+        silicarb_bee: ["f",28800,{"silicarb_casing":4.0,"titanium_steel_frame":4.0,"precision_servo":4.0,"drone_drive_assembly":2.0,"wiring_bundle":4.0,"gold_plated_circuit_board":4.0,"heat_sink":2.0,"sensor_array":2.0,"veyran_silicarb_laser":1.0}],
+        silicarb_casing: ["p",480,{"silicarb":6.0,"titanium":2.0}],
+        silicon_bee: ["f",28800,{"silicarb_casing":4.0,"titanium_steel_frame":4.0,"precision_servo":4.0,"drone_drive_assembly":2.0,"wiring_bundle":4.0,"gold_plated_circuit_board":4.0,"heat_sink":2.0,"sensor_array":2.0,"silicon_mining_laser_t3":1.0}],
+        silicon_laser_head: ["p",900,{"silicon":10.0,"copper":5.0}],
+        silicon_mining_laser: ["f",5400,{"structural_frame":2.0,"wiring_bundle":2.0,"circuit_board":2.0,"heat_sink":2.0,"silicon_laser_head":2.0}],
+        silicon_mining_laser_t2: ["f",21600,{"steel_frame":3.0,"wiring_bundle":3.0,"silver_plated_circuit_board":3.0,"heat_sink":3.0,"silicon_laser_head":3.0,"silicon_mining_laser":1.0}],
+        silicon_mining_laser_t3: ["f",43200,{"titanium_steel_frame":5.0,"wiring_bundle":5.0,"gold_plated_circuit_board":5.0,"heat_sink":5.0,"silicon_laser_head":5.0,"silicon_mining_laser_t2":1.0}],
+        silicon_mining_laser_t4: ["f",54000,{"titanium_steel_frame":5.0,"wiring_bundle":5.0,"gold_plated_circuit_board":5.0,"heat_sink":5.0,"silicon_laser_head":5.0,"silicarb_casing":1.0,"precision_servo":1.0,"silicon_mining_laser_t3":1.0}],
+        silver_bee: ["f",28800,{"silicarb_casing":4.0,"titanium_steel_frame":4.0,"precision_servo":4.0,"drone_drive_assembly":2.0,"wiring_bundle":4.0,"gold_plated_circuit_board":4.0,"heat_sink":2.0,"sensor_array":2.0,"silver_mining_laser_t3":1.0}],
+        silver_coin: ["p",300,{"silver":5.0}],
+        silver_laser_head: ["p",900,{"silver":7.0,"copper":5.0,"silicon":3.0}],
+        silver_mining_laser: ["f",9000,{"structural_frame":3.0,"wiring_bundle":3.0,"circuit_board":3.0,"heat_sink":3.0,"silver_laser_head":3.0}],
+        silver_mining_laser_t2: ["f",36000,{"steel_frame":5.0,"wiring_bundle":5.0,"silver_plated_circuit_board":5.0,"heat_sink":5.0,"silver_laser_head":5.0,"silver_mining_laser":1.0}],
+        silver_mining_laser_t3: ["f",72000,{"titanium_steel_frame":8.0,"wiring_bundle":8.0,"gold_plated_circuit_board":8.0,"heat_sink":8.0,"silver_laser_head":8.0,"silver_mining_laser_t2":1.0}],
+        silver_mining_laser_t4: ["f",90000,{"titanium_steel_frame":8.0,"wiring_bundle":8.0,"gold_plated_circuit_board":8.0,"heat_sink":8.0,"silver_laser_head":8.0,"silicarb_casing":1.0,"precision_servo":1.0,"silver_mining_laser_t3":1.0}],
+        silver_plated_circuit_board: ["p",480,{"silicon":4.0,"copper":2.0,"silver":2.0}],
+        station_design_package_t4: ["p",900,{"iron":13.75,"copper":7.5,"silicon":5.75,"silicarb":5.5,"titanium":5.5,"carbon":4.5,"cupronickel":2.25,"invar":1.5,"gold":1.25,"bronze":1.0,"titanium_steel":0.75,"steel":0.5,"silver":0.25}],
+        steel_bee: ["f",28800,{"silicarb_casing":4.0,"titanium_steel_frame":4.0,"precision_servo":4.0,"drone_drive_assembly":2.0,"wiring_bundle":4.0,"gold_plated_circuit_board":4.0,"heat_sink":2.0,"sensor_array":2.0,"veyran_steel_laser":1.0}],
+        steel_frame: ["p",360,{"steel":6.0}],
+        storage_container: ["f",1800,{"hull_panel":4.0,"structural_frame":3.0,"composite_panel":2.0,"actuator":1.0}],
+        structural_frame: ["p",360,{"iron":6.0}],
+        tin_bee: ["f",28800,{"silicarb_casing":4.0,"titanium_steel_frame":4.0,"precision_servo":4.0,"drone_drive_assembly":2.0,"wiring_bundle":4.0,"gold_plated_circuit_board":4.0,"heat_sink":2.0,"sensor_array":2.0,"tin_mining_laser_t3":1.0}],
+        tin_laser_head: ["p",900,{"copper":9.5,"silicon":5.0,"uranium":0.5}],
+        tin_mining_laser_t2: ["f",25200,{"steel_frame":4.0,"wiring_bundle":4.0,"silver_plated_circuit_board":4.0,"heat_sink":4.0,"tin_laser_head":4.0,"iron_mining_laser":1.0}],
+        tin_mining_laser_t3: ["f",50400,{"titanium_steel_frame":6.0,"wiring_bundle":6.0,"gold_plated_circuit_board":6.0,"heat_sink":6.0,"tin_laser_head":6.0,"tin_mining_laser_t2":1.0}],
+        tin_mining_laser_t4: ["f",63000,{"titanium_steel_frame":6.0,"wiring_bundle":6.0,"gold_plated_circuit_board":6.0,"heat_sink":6.0,"tin_laser_head":6.0,"silicarb_casing":1.0,"precision_servo":1.0,"tin_mining_laser_t3":1.0}],
+        titanium_bee: ["f",28800,{"silicarb_casing":4.0,"titanium_steel_frame":4.0,"precision_servo":4.0,"drone_drive_assembly":2.0,"wiring_bundle":4.0,"gold_plated_circuit_board":4.0,"heat_sink":2.0,"sensor_array":2.0,"titanium_mining_laser_t3":1.0}],
+        titanium_brace: ["p",240,{"titanium":3.0,"iron":1.0}],
+        titanium_laser_head: ["p",900,{"titanium":8.0,"iron":4.0,"copper":3.0}],
+        titanium_mining_laser: ["f",7200,{"structural_frame":2.0,"wiring_bundle":2.0,"circuit_board":2.0,"heat_sink":2.0,"titanium_laser_head":2.0}],
+        titanium_mining_laser_t2: ["f",28800,{"steel_frame":4.0,"wiring_bundle":4.0,"silver_plated_circuit_board":4.0,"heat_sink":4.0,"titanium_laser_head":4.0,"titanium_mining_laser":1.0}],
+        titanium_mining_laser_t3: ["f",57600,{"titanium_steel_frame":6.0,"wiring_bundle":6.0,"gold_plated_circuit_board":6.0,"heat_sink":6.0,"titanium_laser_head":6.0,"titanium_mining_laser_t2":1.0}],
+        titanium_mining_laser_t4: ["f",72000,{"titanium_steel_frame":6.0,"wiring_bundle":6.0,"gold_plated_circuit_board":6.0,"heat_sink":6.0,"titanium_laser_head":6.0,"silicarb_casing":1.0,"precision_servo":1.0,"titanium_mining_laser_t3":1.0}],
+        titanium_steel_bee: ["f",28800,{"silicarb_casing":4.0,"titanium_steel_frame":4.0,"precision_servo":4.0,"drone_drive_assembly":2.0,"wiring_bundle":4.0,"gold_plated_circuit_board":4.0,"heat_sink":2.0,"sensor_array":2.0,"veyran_titanium_steel_laser":1.0}],
+        titanium_steel_frame: ["p",360,{"titanium_steel":6.0}],
+        uranium_bee: ["f",28800,{"silicarb_casing":4.0,"titanium_steel_frame":4.0,"precision_servo":4.0,"drone_drive_assembly":2.0,"wiring_bundle":4.0,"gold_plated_circuit_board":4.0,"heat_sink":2.0,"sensor_array":2.0,"uranium_mining_laser_t3":1.0}],
+        uranium_laser_head: ["p",900,{"uranium":6.0,"silicon":5.0,"copper":4.0}],
+        uranium_mining_laser: ["f",10800,{"structural_frame":3.0,"wiring_bundle":3.0,"circuit_board":3.0,"heat_sink":3.0,"uranium_laser_head":3.0}],
+        uranium_mining_laser_t2: ["f",43200,{"steel_frame":6.0,"wiring_bundle":6.0,"silver_plated_circuit_board":6.0,"heat_sink":6.0,"uranium_laser_head":6.0,"uranium_mining_laser":1.0}],
+        uranium_mining_laser_t3: ["f",86400,{"titanium_steel_frame":9.0,"wiring_bundle":9.0,"gold_plated_circuit_board":9.0,"heat_sink":9.0,"uranium_laser_head":9.0,"uranium_mining_laser_t2":1.0}],
+        uranium_mining_laser_t4: ["f",108000,{"titanium_steel_frame":9.0,"wiring_bundle":9.0,"gold_plated_circuit_board":9.0,"heat_sink":9.0,"uranium_laser_head":9.0,"silicarb_casing":1.0,"precision_servo":1.0,"uranium_mining_laser_t3":1.0}],
+        veyran_bronze_laser: ["f",57600,{"titanium_steel_frame":6.0,"wiring_bundle":6.0,"gold_plated_circuit_board":6.0,"heat_sink":6.0,"copper_laser_head":3.0,"tin_laser_head":3.0,"copper_mining_laser_t2":1.0}],
+        veyran_bronze_laser_t4: ["f",72000,{"titanium_steel_frame":6.0,"wiring_bundle":6.0,"gold_plated_circuit_board":6.0,"heat_sink":6.0,"copper_laser_head":3.0,"tin_laser_head":3.0,"silicarb_casing":1.0,"precision_servo":1.0,"veyran_bronze_laser":1.0}],
+        veyran_cupronickel_laser: ["f",57600,{"titanium_steel_frame":6.0,"wiring_bundle":6.0,"gold_plated_circuit_board":6.0,"heat_sink":6.0,"copper_laser_head":3.0,"nickel_laser_head":3.0,"copper_mining_laser_t2":1.0}],
+        veyran_cupronickel_laser_t4: ["f",72000,{"titanium_steel_frame":6.0,"wiring_bundle":6.0,"gold_plated_circuit_board":6.0,"heat_sink":6.0,"copper_laser_head":3.0,"nickel_laser_head":3.0,"silicarb_casing":1.0,"precision_servo":1.0,"veyran_cupronickel_laser":1.0}],
+        veyran_invar_laser: ["f",86400,{"titanium_steel_frame":8.0,"wiring_bundle":8.0,"gold_plated_circuit_board":8.0,"heat_sink":8.0,"iron_laser_head":3.0,"nickel_laser_head":3.0,"iron_mining_laser_t2":1.0}],
+        veyran_invar_laser_t4: ["f",108000,{"titanium_steel_frame":8.0,"wiring_bundle":8.0,"gold_plated_circuit_board":8.0,"heat_sink":8.0,"iron_laser_head":3.0,"nickel_laser_head":3.0,"silicarb_casing":1.0,"precision_servo":1.0,"veyran_invar_laser":1.0}],
+        veyran_silicarb_laser: ["f",57600,{"titanium_steel_frame":6.0,"wiring_bundle":6.0,"gold_plated_circuit_board":6.0,"heat_sink":6.0,"silicon_laser_head":3.0,"carbon_laser_head":3.0,"silicon_mining_laser_t2":1.0}],
+        veyran_silicarb_laser_t4: ["f",72000,{"titanium_steel_frame":6.0,"wiring_bundle":6.0,"gold_plated_circuit_board":6.0,"heat_sink":6.0,"silicon_laser_head":3.0,"carbon_laser_head":3.0,"silicarb_casing":1.0,"precision_servo":1.0,"veyran_silicarb_laser":1.0}],
+        veyran_steel_laser: ["f",57600,{"titanium_steel_frame":6.0,"wiring_bundle":6.0,"gold_plated_circuit_board":6.0,"heat_sink":6.0,"iron_laser_head":3.0,"carbon_laser_head":3.0,"iron_mining_laser_t2":1.0}],
+        veyran_steel_laser_t4: ["f",72000,{"titanium_steel_frame":6.0,"wiring_bundle":6.0,"gold_plated_circuit_board":6.0,"heat_sink":6.0,"iron_laser_head":3.0,"carbon_laser_head":3.0,"silicarb_casing":1.0,"precision_servo":1.0,"veyran_steel_laser":1.0}],
+        veyran_titanium_steel_laser: ["f",86400,{"titanium_steel_frame":8.0,"wiring_bundle":8.0,"gold_plated_circuit_board":8.0,"heat_sink":8.0,"iron_laser_head":3.0,"titanium_laser_head":3.0,"iron_mining_laser_t2":1.0}],
+        veyran_titanium_steel_laser_t4: ["f",108000,{"titanium_steel_frame":8.0,"wiring_bundle":8.0,"gold_plated_circuit_board":8.0,"heat_sink":8.0,"iron_laser_head":3.0,"titanium_laser_head":3.0,"silicarb_casing":1.0,"precision_servo":1.0,"veyran_titanium_steel_laser":1.0}],
+        wayfarer_bay_t1: ["f",86400,{"hull_panel":20.0,"structural_frame":20.0,"titanium_brace":20.0,"composite_panel":10.0,"actuator":10.0}],
+        wayfarer_bay_t2: ["f",172800,{"hull_panel":40.0,"steel_frame":40.0,"titanium_brace":40.0,"composite_panel":20.0,"actuator":20.0,"wayfarer_bay_t1":1.0}],
+        wayfarer_bay_t3: ["f",259200,{"hull_panel":60.0,"titanium_steel_frame":60.0,"titanium_brace":60.0,"composite_panel":30.0,"actuator":30.0,"wayfarer_bay_t2":1.0}],
+        wayfarer_bay_t4: ["f",345600,{"silicarb_casing":100.0,"titanium_steel_frame":100.0,"precision_servo":80.0,"wiring_bundle":40.0,"wayfarer_bay_t3":1.0}],
+        wiring_bundle: ["p",180,{"copper":3.0}],
+    };
+    // RECIPES END
+    const MIN_MASS = 1; // Deposits smaller than this are treated as mined out
+    const MAX_ROWS = 300;
+    // The game's names that differ from the item id in title case
+    const NAMES = {
+        fuel: 'Liquid Hydrogen',
+        chemical_fuel_cartridge: 'Liquid Hydrogen Cartridge',
+        fuel_cartridge: 'Nuclear Fuel Cartridge',
+        silver_plated_circuit_board: 'Silver-plated Circuit Board',
+        gold_plated_circuit_board: 'Gold-plated Circuit Board',
+        printer_manual_v2: 'Printer Manual',
+        fabricator_manual_v2: 'Fabricator Manual',
+    };
+    // Hauling drones as the game defines them: m³ carried, seconds per distance, tank m³, fuel m³ per distance
+    const DRONES = Object.fromEntries(
+        [
+            [1, 'capacity', 35, 120],
+            [1, 'speed', 20, 90],
+            [2, 'capacity', 45, 100],
+            [2, 'speed', 25, 75],
+            [3, 'capacity', 55, 86],
+            [3, 'speed', 30, 50],
+        ].map(([tier, type, cargo, seconds]) => [
+            `hauling_drone_t${tier}_${type}`,
+            {
+                name: `T${tier} ${type === 'speed' ? 'Speed' : 'Capacity'} Drone`,
+                tier,
+                cargo,
+                seconds,
+                tank: tier * 2,
+                burn: (tier * (type === 'capacity' ? 10 : 5)) / 100,
+            },
+        ])
+    );
+
+    // data.jobs: job id -> job. data.stations: id -> { name, x, y, checkedAt }.
+    // data.asteroids: "x,y" -> { x, y, seenAt, deposits }. Times are epoch seconds.
+    const data = load(DATA_KEY, {
+        selfId: null,
+        position: null,
+        clockOffset: 0,
+        jobs: {},
+        stations: {},
+        asteroids: {},
+        mining: null, // Your laser, talent multipliers and ship limits
+    });
+    const ui = load(UI_KEY, {
+        x: 12,
+        y: 80,
+        tab: 'production',
+        collapsed: false,
+        search: '',
+        sort: 'distance',
+        sortReverse: false,
+        fleet: null, // [{ id, qty }] once you change it
+        distance: '',
+        stationSearch: '',
+        stationSort: 'distance',
+        craftItem: '',
+        craftQty: 1,
+        autoMax: false, // Press max in the refine dialog. Off unless you turn it on
+    });
+    const openStations = new Set(); // Station ids whose storage is showing
+    const openDeposits = new Set(); // "x,y,material" of nonstop deposits showing their figures
+
+    function load(key, fallback) {
+        try {
+            return { ...fallback, ...JSON.parse(localStorage.getItem(key)) };
+        } catch {
+            return fallback;
+        }
+    }
+
+    function save(key, value) {
+        try {
+            localStorage.setItem(key, JSON.stringify(value));
+        } catch (error) {
+            console.warn('[OrefarerTracker] Could not save:', error);
+        }
+    }
+
+    const serverNow = () => Date.now() / 1000 + data.clockOffset;
+    // Your own record as the game sent it, for the same purpose as the locations below. Not saved.
+    let ownState = null;
+    // Locations as the game sent them, which later patches apply to. Not saved.
+    const locations = new Map();
+
+    // ---------------------------------------------------------------- Reading messages
+
+    function noteStation(station) {
+        if (!station?.id) return null;
+        const known = (data.stations[station.id] ??= { checkedAt: null });
+        known.name = station.name ?? known.name;
+        known.x = station.x ?? known.x;
+        known.y = station.y ?? known.y;
+        for (const key of ['faction', 'specialty', 'machines', 'phase']) {
+            if (station[key] !== undefined) known[key] = station[key];
+        }
+        return known;
+    }
+
+    function saveJob(job, stationId) {
+        if (!job?.id || !data.selfId || job.guestId !== data.selfId) return;
+        data.jobs[job.id] = {
+            id: job.id,
+            stationId,
+            kind: job.kind,
+            itemId: job.itemId ?? job.materialId,
+            amount: job.outputAmount,
+            completesAt: job.completesAt ?? null,
+        };
+    }
+
+    /**
+     * A station's own job list replaces what was saved for it, so collected jobs drop out.
+     * An empty list with a non-zero jobCount only means the details were not sent.
+     */
+    function readStation(station, viewed = false) {
+        const known = noteStation(station);
+        if (known && station.slotVolume > 0 && Number.isFinite(station.usedSlots)) {
+            known.room = Math.max(0, station.slotCapacity - station.usedSlots) * station.slotVolume; // m³ in empty slots
+            known.roomAt = serverNow();
+        }
+        if (known && Array.isArray(station.inventory)) {
+            if (station.inventory.length || viewed || station.id === data.originId) {
+                known.storage = station.inventory.map(({ materialId, itemId, kind, quality, amount }) => ({
+                    id: materialId ?? itemId,
+                    kind,
+                    quality,
+                    amount: Number(amount),
+                }));
+                known.storageAt = serverNow();
+            }
+        }
+        if (!known || !data.selfId || !Array.isArray(station.jobs)) return;
+        if (station.jobs.length === 0 && station.jobCount !== 0) return;
+        for (const job of Object.values(data.jobs)) {
+            if (job.stationId === station.id) delete data.jobs[job.id];
+        }
+        for (const job of station.jobs) saveJob(job, station.id);
+        known.checkedAt = serverNow();
+    }
+
+    function readLocation(location) {
+        if (!Number.isFinite(location?.x) || !Number.isFinite(location?.y) || location.asteroid === undefined) return;
+        const key = `${location.x},${location.y}`;
+        locations.set(key, location);
+        if (!location.asteroid) {
+            delete data.asteroids[key];
+            return;
+        }
+        data.asteroids[key] = {
+            x: location.x,
+            y: location.y,
+            id: location.asteroid.id,
+            seenAt: serverNow(),
+            sampledAt: location.asteroid.massSimulation?.sampledAt ?? null,
+            deposits: (location.asteroid.deposits ?? []).map((deposit) => ({
+                material: deposit.name ?? deposit.id,
+                mass: Number(deposit.mass),
+                quality: Number(deposit.quality),
+                // m³ per second everyone together was taking when this was sent
+                drain: Number(location.asteroid.massSimulation?.rates?.[deposit.id] ?? 0),
+            })),
+        };
+    }
+
+    /**
+     * Apply the game's patch operations to a copy of an object. Lists are addressed by item id.
+     * @returns {object|null} The patched copy, or null if the patch does not fit what is held
+     */
+    function patched(target, operations) {
+        const copy = structuredClone(target);
+        const child = (node, key) => (Array.isArray(node) ? node.find((item) => item.id === key) : node?.[key]);
+        for (const { op, path, value, ids } of operations) {
+            if (!path?.length || path.some((key) => ['__proto__', 'constructor', 'prototype'].includes(key))) return null;
+            const parent = path.slice(0, -1).reduce(child, copy);
+            const key = path.at(-1);
+            if (!parent || typeof parent !== 'object') return null;
+            if (op === 'order') {
+                parent[key] = ids.map((id) => child(parent[key], id)).filter(Boolean);
+            } else if (Array.isArray(parent)) {
+                const index = parent.findIndex((item) => item.id === key);
+                if (op === 'set') parent[index < 0 ? parent.length : index] = value;
+                else if (index >= 0) parent.splice(index, 1);
+            } else if (op === 'set') {
+                parent[key] = value;
+            } else {
+                delete parent[key];
+            }
+        }
+        return copy;
+    }
+
+    function readJobPatch(operations) {
+        // Closing a station panel removes every job and then empties the list. That is not collection.
+        const emptied = new Set(
+            operations.filter((op) => op.op === 'order' && op.ids?.length === 0).map((op) => op.path?.join('/'))
+        );
+        for (const { op, path, value } of operations) {
+            if (!Array.isArray(path) || path.at(-2) !== 'jobs') continue;
+            // HQ is ['playerStations', 'origin', 'jobs', id]; others are ['playerStations', 'stations', stationId, ...]
+            let stationId = null;
+            if (path[0] === 'playerStations') stationId = path.at(-3) === 'origin' ? data.originId : path.at(-3);
+            else if (path[0] === 'station') stationId = data.dockedId;
+            else continue;
+            if (op === 'set' && stationId) saveJob(value, stationId);
+            if (op === 'remove' && !emptied.has(path.slice(0, -1).join('/'))) delete data.jobs[path.at(-1)];
+        }
+    }
+
+    /** Asteroids that leave the view are kept: the panel is meant to remember them */
+    function readLocationPatch(patch) {
+        for (const location of patch.upsert ?? []) readLocation(location);
+        for (const { key, ops } of patch.update ?? []) {
+            const known = locations.get(key);
+            const next = known && patched(known, ops);
+            if (next) readLocation(next);
+        }
+    }
+
+    function readSelf(self) {
+        const position = self.position ?? self.square;
+        if (Number.isFinite(position?.x) && Number.isFinite(position?.y)) {
+            data.position = { x: position.x, y: position.y };
+        }
+        if (!self.talentMultipliers || !Array.isArray(self.laser)) return;
+        const { mining, droneSpeed, droneCapacity, droneFuel, printingSpeed, fabricationSpeed } = self.talentMultipliers;
+        const owned = {};
+        for (const drone of self.drones ?? []) {
+            if (DRONES[drone.itemId]) owned[drone.itemId] = (owned[drone.itemId] ?? 0) + 1;
+        }
+        const bay = /drone_bay_t(\d)_(\d)/.exec(JSON.stringify(self.droneBay ?? ''));
+        data.mining = {
+            lasers: self.laser.filter(Boolean).map(({ name, rate, materials, power }) => ({ name, rate, materials, power })),
+            material: self.mining?.materialId ?? null,
+            asteroidId: self.mining?.asteroidId ?? null,
+            multipliers: { mining, droneSpeed, droneCapacity, droneFuel, printingSpeed, fabricationSpeed },
+            shipTier: self.shipTier,
+            cargo: self.cargo?.capacity ?? null,
+            flightSeconds: [self.engine].flat().find(Boolean)?.timePerDistance ?? null, // Per unit of distance
+            operatorLevel: self.experience?.levels?.drone_operator ?? 1,
+            bayCapacity: bay ? (bay[1] - 1) * 2 + Number(bay[2]) : 0,
+            owned,
+            drones: (self.drones ?? []).map(({ itemId, enabled, enabledAt, state, waitReason, fuel }) => ({
+                itemId,
+                enabled,
+                enabledAt,
+                state,
+                waitReason,
+                fuel,
+            })),
+            fuelType: self.droneFuelType ?? 'fuel',
+            slots: (self.cargo?.slots ?? []).map(({ itemId, kind, quality, amount }) => ({
+                itemId,
+                kind,
+                quality,
+                amount: Number(amount),
+            })),
+            slotCapacity: self.cargo?.slotCapacity ?? null,
+            slotVolume: self.cargo?.slotVolume ?? null,
+            usedSlots: self.cargo?.usedSlots ?? null,
+            unload: self.droneStation ? { id: self.droneStation.id, x: self.droneStation.x, y: self.droneStation.y } : null,
+            haulOre: self.droneStation?.oreId ?? null, // The one ore drones are set to carry, or 'all'
+            paused: Boolean(self.mining?.paused),
+            lasersMining: self.mining?.orders?.length ?? 1,
+            home: self.home ? { x: self.home.x, y: self.home.y } : null,
+        };
+    }
+
+    // ---------------------------------------------------------------- Drone hauling
+
+    const fleet = () => {
+        if (ui.fleet) return ui.fleet;
+        const owned = Object.entries(data.mining?.owned ?? {}).map(([id, qty]) => ({ id, qty }));
+        return owned.length ? owned : [{ id: 'hauling_drone_t1_capacity', qty: 1 }];
+    };
+
+    /** The fastest fitted laser for a material, with your talent applied, or null if none mines it */
+    function miningRate(material) {
+        const rates = (data.mining?.lasers ?? [])
+            .filter((laser) => laser.materials?.includes(material))
+            .map((laser) => laser.rate);
+        return rates.length ? Math.max(...rates) * (data.mining.multipliers.mining?.[material] ?? 1) : null;
+    }
+
+    function fleetStats() {
+        const { droneSpeed = 1, droneCapacity = 1, droneFuel = 1 } = data.mining.multipliers;
+        return fleet()
+            .filter((entry) => DRONES[entry.id] && entry.qty > 0)
+            .map(({ id, qty }) => {
+                const drone = DRONES[id];
+                const burn = drone.burn * droneFuel;
+                return {
+                    name: drone.name,
+                    tier: drone.tier,
+                    qty,
+                    cargo: drone.cargo * droneCapacity,
+                    seconds: drone.seconds / droneSpeed,
+                    burn,
+                    range: drone.tank / (2 * burn), // Furthest round trip on a full tank
+                };
+            });
+    }
+
+    /** m³ per second the fleet can carry over a distance */
+    const hauling = (drones, distance) =>
+        drones
+            .filter((drone) => distance <= drone.range)
+            .reduce((sum, d) => sum + (d.qty * d.cargo) / (2 * Math.max(distance, 1e-9) * d.seconds), 0);
+
+    /** Furthest distance at which the fleet still carries as fast as you mine */
+    function sustainableDistance(drones, rate) {
+        let best = 0;
+        for (const { range } of drones) {
+            const reach = drones
+                .filter((drone) => drone.range >= range)
+                .reduce((sum, d) => sum + (d.qty * d.cargo) / (2 * d.seconds), 0);
+            best = Math.max(best, Math.min(range, reach / rate));
+        }
+        return best;
+    }
+
+    const homeDistance = (point) =>
+        data.mining?.home ? Math.hypot(point.x - data.mining.home.x, point.y - data.mining.home.y) : null;
+
+    /** @returns {boolean} Whether the message could have changed anything */
+    function readMessage(message) {
+        // Cargo and what is being mined also arrive on their own
+        if (message?.type === 'inventory_sync' && ownState) {
+            ownState = { ...ownState, cargo: message.cargo ?? ownState.cargo, mining: message.mining };
+            readSelf(ownState);
+            return true;
+        }
+        if (message?.type !== 'snapshot' && message?.type !== 'world') return false;
+        const body = message.data ?? {};
+        if (Number.isFinite(body.now)) data.clockOffset = body.now - Date.now() / 1000;
+        if (body.self?.id) data.selfId = body.self.id;
+        if (body.self) {
+            ownState = body.self;
+            readSelf(ownState);
+        }
+        if (message.selfPatch && ownState) {
+            const next = patched(ownState, message.selfPatch);
+            if (next) {
+                ownState = next;
+                readSelf(ownState);
+            }
+        }
+
+        const origin = body.playerStations?.origin;
+        if (origin?.id) data.originId = origin.id;
+        for (const station of [...(body.playerStations?.stations ?? []), origin]) {
+            if (station) readStation(station);
+        }
+        if (body.station) {
+            data.dockedId = body.station.id;
+            readStation(body.station, true);
+        }
+        for (const location of Object.values(body.locations ?? {})) readLocation(location);
+        if (message.locationPatch) readLocationPatch(message.locationPatch);
+        if (Array.isArray(message.collectionPatch)) readJobPatch(message.collectionPatch);
+        return true;
+    }
+
+    // Under the dev loader this runs in Tampermonkey's sandbox, where the game's window is unsafeWindow
+    const page = typeof unsafeWindow === 'undefined' ? window : unsafeWindow;
+
+    // Incoming socket messages only. Outgoing ones carry the login token and are never read.
+    const NativeWebSocket = page.WebSocket;
+    page.WebSocket = new Proxy(NativeWebSocket, {
+        construct(target, args, newTarget) {
+            const socket = Reflect.construct(target, args, newTarget);
+            socket.addEventListener('message', (event) => {
+                if (typeof event.data !== 'string') return;
+                try {
+                    if (!readMessage(JSON.parse(event.data))) return;
+                    save(DATA_KEY, data);
+                    renderIfChanged();
+                } catch (error) {
+                    console.warn('[OrefarerTracker] Could not read a message:', error);
+                }
+            });
+            return socket;
+        },
+    });
+
+    // ---------------------------------------------------------------- Panel
+
+    const STYLE = `
+        .panel { position: fixed; z-index: 2147483646; width: 520px; max-width: 95vw; background: #15181d; color: #dde3ea;
+            border: 1px solid #4a5260; border-radius: 6px; font: 12px/1.4 sans-serif; box-shadow: 0 4px 16px #0008; }
+        .bar { display: flex; gap: 4px; align-items: center; padding: 4px 6px; cursor: move; user-select: none; }
+        .title { flex: 1; font-weight: bold; }
+        button, input, select { font: inherit; color: inherit; background: #242a33; border: 1px solid #4a5260;
+            border-radius: 4px; padding: 2px 8px; }
+        button { cursor: pointer; }
+        button.active { background: #3b5b88; }
+        .filters { display: flex; gap: 4px; padding: 4px 6px; }
+        .filters input { flex: 1; min-width: 0; }
+        .body { max-height: 50vh; overflow: auto; padding: 0 6px 6px; }
+        table { width: 100%; border-collapse: collapse; }
+        th, td { text-align: left; padding: 2px 6px 2px 0; border-bottom: 1px solid #2b313b; }
+        h4 { margin: 8px 0 2px; }
+        .explained { text-decoration: underline dotted; cursor: help; }
+        .status { padding: 2px 6px 4px; border-bottom: 1px solid #2b313b; }
+        .muted { color: #8d98a6; font-weight: normal; }
+        .ready { color: #6fdc8c; font-weight: bold; }
+        .outline { position: fixed; z-index: 2147483645; box-sizing: border-box; border: 4px solid #ffd54a;
+            pointer-events: none; }
+        [hidden] { display: none !important; }
+    `;
+
+    let view = null; // Panel elements, once the page is ready
+    let shownSignature = '';
+    let timers = []; // Functions that refresh a time on screen
+
+    function element(tag, properties = {}, children = []) {
+        const node = Object.assign(document.createElement(tag), properties);
+        node.append(...children);
+        return node;
+    }
+
+    function words(id) {
+        const [, kind, tier, model] = /^(drone_bay|engine)_t(\d)_(\d)$/.exec(id) ?? [];
+        if (kind) return `T${tier} ${kind === 'engine' ? 'Engine' : 'Drone Bay'} ${model}`;
+        if (NAMES[id]) return NAMES[id];
+        if (DRONES[id]) return DRONES[id].name;
+        const titled = (text) => text.replace(/_/g, ' ').replace(/\b[a-z]/g, (letter) => letter.toUpperCase());
+        const [, base, level] = /^(.+)_t(\d)$/.exec(id) ?? [];
+        if (base) return `T${level} ${titled(base.replace(/^drone_design/, 'shuttle_design'))}`;
+        return titled(String(id ?? 'unknown'));
+    }
+
+    function duration(seconds) {
+        const total = Math.max(0, Math.floor(seconds));
+        const days = Math.floor(total / 86400);
+        const hours = Math.floor((total % 86400) / 3600);
+        const minutes = Math.floor((total % 3600) / 60);
+        if (days) return `${days}d ${hours}h`;
+        if (hours) return `${hours}h ${minutes}m`;
+        return minutes ? `${minutes}m ${total % 60}s` : `${total}s`;
+    }
+
+    /** A node whose text is recalculated every second */
+    function timed(tag, update) {
+        const node = element(tag);
+        const refresh = () => update(node);
+        refresh();
+        timers.push(refresh);
+        return node;
+    }
+
+    const ageCell = (at) =>
+        timed('span', (node) => {
+            node.textContent = at ? `${duration(serverNow() - at)} ago` : 'never';
+        });
+
+    function table(headings, rows) {
+        const head = element(
+            'tr',
+            {},
+            headings.map((heading) => {
+                const [textContent, title, onClick] = [].concat(heading);
+                if (!title) return element('th', {}, [textContent]);
+                const label = element('span', { className: 'explained', title, textContent });
+                if (onClick) {
+                    label.style.cursor = 'pointer';
+                    label.addEventListener('click', onClick);
+                }
+                return element('th', {}, [label]);
+            })
+        );
+        return element('table', {}, [head, ...rows]);
+    }
+
+    const row = (cells) =>
+        element(
+            'tr',
+            {},
+            cells.map((cell) => element('td', {}, [cell]))
+        );
+
+    function autoMaxSetting() {
+        const box = element('input', { type: 'checkbox', checked: ui.autoMax });
+        box.addEventListener('change', () => setUi({ autoMax: box.checked }));
+        const title =
+            "Fills in the largest amount when the refine dialog opens, by pressing the dialog's own max button. " +
+            'It never queues or submits. This operates the game, so it goes beyond a read-only script: use it at your own risk.';
+        return element('label', { className: 'muted', title }, [box, ' Press max in the refine dialog']);
+    }
+
+    function productionContent() {
+        const jobs = Object.values(data.jobs);
+        if (!jobs.length) {
+            return [
+                element('p', { textContent: "No jobs seen yet. Open a station's panel in the game." }),
+                autoMaxSetting(),
+            ];
+        }
+        const soonest = (a, b) => (a.completesAt ?? Infinity) - (b.completesAt ?? Infinity);
+        const byStation = new Map();
+        for (const job of jobs.sort(soonest)) {
+            if (!byStation.has(job.stationId)) byStation.set(job.stationId, []);
+            byStation.get(job.stationId).push(job);
+        }
+        const sections = [...byStation].flatMap(([stationId, stationJobs]) => {
+            const station = data.stations[stationId] ?? {};
+            const where = station.x === undefined ? '' : ` (${station.x}, ${station.y})`;
+            const heading = element('h4', {}, [
+                `${station.name ?? 'Unknown station'}${where} `,
+                element('span', { className: 'muted' }, ['checked ', ageCell(station.checkedAt)]),
+            ]);
+            const rows = stationJobs.map((job) => {
+                const remaining = timed('span', (node) => {
+                    const left = job.completesAt === null ? null : job.completesAt - serverNow();
+                    node.textContent = left === null ? 'queued' : left > 0 ? duration(left) : 'ready to collect';
+                    node.className = left !== null && left <= 0 ? 'ready' : '';
+                });
+                const dismiss = element('button', { textContent: '✕', title: 'Remove from this list' });
+                dismiss.addEventListener('click', () => {
+                    delete data.jobs[job.id];
+                    save(DATA_KEY, data);
+                    renderIfChanged();
+                });
+                return row([words(job.kind), `${words(job.itemId)} × ${job.amount}`, remaining, dismiss]);
+            });
+            return [heading, table(['Kind', 'Output', 'Time left', ''], rows)];
+        });
+        return [...sections, autoMaxSetting()];
+    }
+
+    const unknown = (title) => element('span', { className: 'explained', textContent: '?', title });
+    const distanceTo = (point) =>
+        data.position && point.x !== undefined ? Math.hypot(point.x - data.position.x, point.y - data.position.y) : null;
+    const distanceCell = (distance) =>
+        distance === null ? unknown('Your position has not been seen yet') : distance.toFixed(1);
+    const flightCell = (distance) =>
+        data.mining?.flightSeconds && distance !== null
+            ? duration(Math.ceil(distance * data.mining.flightSeconds))
+            : unknown('Your position or engine has not been seen yet');
+
+    function stationContent() {
+        const terms = ui.stationSearch.toLowerCase().split(/\s+/).filter(Boolean);
+        const list = Object.entries(data.stations)
+            .filter(([, station]) => station.name !== undefined)
+            .map(([id, station]) => {
+                const services = (station.machines ?? []).map((machine) => SERVICES[machine] ?? words(machine));
+                const specialty = station.specialty ? words(station.specialty) : '';
+                return { ...station, id, services, specialty, distance: distanceTo(station) };
+            })
+            .filter((station) => {
+                const text = `${station.name} ${station.services.join(' ')} ${station.specialty} ${station.x},${station.y}`;
+                return terms.every((term) => text.toLowerCase().includes(term));
+            })
+            .sort((a, b) =>
+                ui.stationSort === 'name'
+                    ? a.name.localeCompare(b.name)
+                    : (a.distance ?? 0) - (b.distance ?? 0) || a.name.localeCompare(b.name)
+            );
+        if (!list.length) {
+            return [element('p', { textContent: terms.length ? 'No matching stations.' : 'No stations seen yet.' })];
+        }
+
+        const rows = list.flatMap((station) => {
+            const name = element('span', {
+                className: 'explained',
+                textContent: station.name,
+                title: `${station.faction ?? 'Unknown faction'}. Click to show your storage here.`,
+            });
+            name.addEventListener('click', () => {
+                if (!openStations.delete(station.id)) openStations.add(station.id);
+                render();
+            });
+            const jobs = Object.values(data.jobs).filter((job) => job.stationId === station.id);
+            const yours = timed('span', (node) => {
+                const ready = jobs.filter((job) => job.completesAt !== null && job.completesAt <= serverNow()).length;
+                node.textContent = jobs.length ? `${jobs.length} job${jobs.length > 1 ? 's' : ''}` : '';
+                if (ready) node.textContent += `, ${ready} ready`;
+                node.className = ready ? 'ready' : '';
+            });
+            const services = [station.services.join(', ') || 'None'];
+            if (station.specialty) services.push(` (${station.specialty})`);
+            if (station.phase && station.phase !== 'active') services.push(` · ${words(station.phase)}`);
+            const main = row([
+                name,
+                services.join(''),
+                coordinates(station),
+                distanceCell(station.distance),
+                flightCell(station.distance),
+                yours,
+            ]);
+            if (!openStations.has(station.id)) return [main];
+
+            const stored = !station.storage
+                ? 'Storage not checked. Open this station in the game.'
+                : station.storage.length
+                  ? station.storage
+                        .map((item) => {
+                            const quality = item.quality == null ? '' : ` (${(item.quality * 100).toFixed(1)}% quality)`;
+                            return `${words(item.id)}: ${item.amount.toLocaleString()}${item.kind === 'printed' ? '' : ' m³'}${quality}`;
+                        })
+                        .join(' · ')
+                  : 'Nothing stored.';
+            const cell = element('td', { colSpan: 6, className: 'muted' }, [stored]);
+            if (station.storage) cell.append(' Checked ', ageCell(station.storageAt));
+            return [main, element('tr', {}, [cell])];
+        });
+        const headings = [
+            'Name',
+            'Services',
+            ['At', 'Map coordinates (x, y)'],
+            ['Dist', 'Distance from where you are now'],
+            ['Flight', 'Flying time from where you are now with your current engine'],
+            ['Yours', 'Your production jobs at this station'],
+        ];
+        return [table(headings, rows)];
+    }
+
+    // ---------------------------------------------------------------- Crafting planner
+
+    const amount = (value) => Math.max(0, Math.ceil(value * 100 - 1e-6) / 100).toLocaleString();
+
+    /** Everything seen in station storage and your cargo, in total and by place */
+    function stock() {
+        const held = { printed: {}, refined: {}, ore: {} };
+        const where = {}; // item -> place -> { printed, refined, ore }
+        const add = (place, kind, id, quantity, quality) => {
+            const type = kind === 'raw' ? 'ore' : kind;
+            if (!held[type]) return;
+            const worth = kind === 'raw' ? quantity * (quality ?? 0) : quantity;
+            held[type][id] = (held[type][id] ?? 0) + worth;
+            const here = ((where[id] ??= {})[place] ??= { printed: 0, refined: 0, ore: 0 });
+            here[type] += worth;
+        };
+        for (const slot of data.mining?.slots ?? []) {
+            add('Ship cargo', slot.kind, slot.itemId, slot.amount, slot.quality);
+        }
+        const places = ['your cargo'];
+        for (const station of Object.values(data.stations)) {
+            if (!station.storage?.length) continue;
+            const name = station.name ?? 'Unknown station';
+            for (const item of station.storage) add(name, item.kind, item.id, item.amount, item.quality);
+            places.push(`${name} (checked ${duration(serverNow() - station.storageAt)} ago)`);
+        }
+        return { held, where, places };
+    }
+
+    /** Output of your jobs that has not been collected yet: totals, and each job by item */
+    function producing() {
+        const made = { printed: {}, refined: {}, jobs: {} };
+        for (const job of Object.values(data.jobs)) {
+            const into = job.kind === 'refine' ? made.refined : made.printed;
+            into[job.itemId] = (into[job.itemId] ?? 0) + Number(job.amount);
+            (made.jobs[job.itemId] ??= []).push(job);
+        }
+        return made;
+    }
+
+    /** The hover text for a "Have" figure: one line for each place and job */
+    function whereabouts(id, type, where, made) {
+        const lines = Object.entries(where[id] ?? {}).flatMap(([place, here]) => {
+            if (type === 'printed') return here.printed > 0 ? [`${place}: ${amount(here.printed)}`] : [];
+            const parts = [];
+            if (here.refined > 0) parts.push(`${amount(here.refined)} refined`);
+            if (here.ore > 0) parts.push(`${amount(here.ore)} from raw ore once refined`);
+            return parts.length ? [`${place}: ${parts.join(', ')}`] : [];
+        });
+        for (const job of made.jobs[id] ?? []) {
+            if ((job.kind === 'refine') !== (type === 'refined')) continue;
+            const left = job.completesAt === null ? null : job.completesAt - serverNow();
+            const when = left === null ? 'queued' : left > 0 ? `ready in ${duration(left)}` : 'ready to collect';
+            const place = data.stations[job.stationId]?.name ?? 'Unknown station';
+            lines.push(`In production at ${place}: ${amount(Number(job.amount))}, ${when}`);
+        }
+        return lines.join('\n') || 'None seen in your cargo, station storage or jobs';
+    }
+
+    /**
+     * Break an item down into the jobs to run and the refined materials to find, using up what you hold.
+     * The item asked for is always built; only its parts are taken from stock.
+     */
+    function craftPlan(item, quantity) {
+        const { held, where, places } = stock();
+        const made = producing();
+        // Order parts so each is handled after everything that uses it
+        const order = [];
+        const visited = new Set();
+        const visit = (id) => {
+            if (visited.has(id) || !RECIPES[id]) return;
+            visited.add(id);
+            Object.keys(RECIPES[id][2]).forEach(visit);
+            order.unshift(id);
+        };
+        visit(item);
+
+        const wanted = { [item]: quantity };
+        const materials = {};
+        const jobs = [];
+        for (const id of order) {
+            const [kind, seconds, inputs] = RECIPES[id];
+            const needed = Math.ceil((wanted[id] ?? 0) - 1e-9);
+            const have = held.printed[id] ?? 0;
+            const coming = made.printed[id] ?? 0;
+            const used = id === item ? 0 : Math.min(needed, Math.floor(have + coming));
+            const make = needed - used;
+            if (needed) jobs.push({ id, kind, have, coming, make, seconds: seconds * make });
+            for (const [input, amount] of Object.entries(inputs)) {
+                const into = RECIPES[input] ? wanted : materials;
+                into[input] = (into[input] ?? 0) + amount * make;
+            }
+        }
+
+        // Alloys and fuel first, since what is short of them becomes a need for other materials
+        const rows = [];
+        const names = [...Object.keys(REFINED_FROM), ...Object.keys(materials).filter((id) => !REFINED_FROM[id])];
+        for (const id of new Set(names)) {
+            const needed = materials[id] ?? 0;
+            if (needed <= 0) continue;
+            const refined = held.refined[id] ?? 0;
+            const ore = held.ore[id] ?? 0;
+            const coming = made.refined[id] ?? 0;
+            const short = Math.max(0, needed - refined - ore - coming);
+            if (short > 0.005 && REFINED_FROM[id]) {
+                for (const [input, amount] of Object.entries(REFINED_FROM[id])) {
+                    materials[input] = (materials[input] ?? 0) + amount * short;
+                }
+            }
+            rows.push({ id, needed, refined, ore, coming, short: short > 0.005 ? short : 0 });
+        }
+        // Parts are listed in the order to make them
+        return { jobs: jobs.reverse(), materials: rows, places, where, made };
+    }
+
+    /** Where to mine a material, from the asteroids seen so far */
+    function sources(row) {
+        if (!row.short) return ['Enough'];
+        if (REFINED_FROM[row.id]) {
+            const inputs = Object.keys(REFINED_FROM[row.id]).map(words).join(', ');
+            return [`Refine from ${inputs} (added below)`];
+        }
+        if (MINED_ALLOYS[row.id]) return [`Mine as an unrefined alloy (${MINED_ALLOYS[row.id]})`];
+        const found = Object.values(data.asteroids).flatMap((asteroid) =>
+            asteroid.deposits
+                .filter((deposit) => deposit.material.replace(/ /g, '_') === row.id && deposit.mass >= MIN_MASS)
+                .map((deposit) => ({ ...deposit, x: asteroid.x, y: asteroid.y, distance: distanceTo(asteroid) }))
+        );
+        if (!found.length) return ['No deposit seen yet'];
+        const nearest = [...found].sort((a, b) => (a.distance ?? 0) - (b.distance ?? 0) || b.quality - a.quality)[0];
+        const best = [...found].sort((a, b) => b.quality - a.quality)[0];
+        const describe = (label, deposit) =>
+            element('div', {}, [
+                `${label} `,
+                coordinates(deposit),
+                `: mine ${Math.ceil(row.short / deposit.quality).toLocaleString()} m³ at ${(deposit.quality * 100).toFixed(1)}%`,
+            ]);
+        const same = nearest.x === best.x && nearest.y === best.y;
+        return same ? [describe('At', nearest)] : [describe('Nearest', nearest), describe('Best', best)];
+    }
+
+    function craftContent() {
+        const group = (kind, label) =>
+            element(
+                'optgroup',
+                { label },
+                Object.keys(RECIPES)
+                    .filter((id) => RECIPES[id][0] === kind)
+                    .map((id) => element('option', { value: id, textContent: words(id) }))
+                    .sort((a, b) => a.textContent.localeCompare(b.textContent))
+            );
+        const select = element('select', {}, [
+            element('option', { value: '', textContent: 'Choose what to build' }),
+            group('p', 'Printed'),
+            group('f', 'Fabricated'),
+        ]);
+        select.value = RECIPES[ui.craftItem] ? ui.craftItem : '';
+        select.addEventListener('change', () => setUi({ craftItem: select.value }));
+        const quantity = element('input', { type: 'number', min: '1', step: '1', value: ui.craftQty });
+        quantity.style.width = '5em';
+        quantity.addEventListener('change', () =>
+            setUi({ craftQty: Math.max(1, Math.floor(Number(quantity.value) || 1)) })
+        );
+        const content = [element('p', {}, [select, ' × ', quantity])];
+        if (!RECIPES[ui.craftItem]) return content;
+
+        const plan = craftPlan(ui.craftItem, ui.craftQty);
+        const { multipliers = {} } = data.mining ?? {};
+        const work = (kind, speed) =>
+            plan.jobs.filter((job) => job.kind === kind).reduce((sum, job) => sum + job.seconds, 0) / (speed ?? 1);
+        const printing = work('p', multipliers.printingSpeed);
+        const fabricating = work('f', multipliers.fabricationSpeed);
+        // What you hold, with anything still in production in parentheses. Hovering says where it is.
+        const holding = (id, type, total, coming) =>
+            element('span', {
+                className: 'explained',
+                textContent: coming > 0 ? `${amount(total)} (+${amount(coming)})` : amount(total),
+                title: whereabouts(id, type, plan.where, plan.made),
+            });
+        content.push(
+            element('h4', {
+                textContent: `Build time: ${duration(printing + fabricating)}`,
+                title: 'All the print and fabricate jobs added together, run one after another. Refining and flying are not included.',
+            }),
+            element('div', {
+                className: 'muted',
+                textContent: `Printing ${duration(printing)} · Fabricating ${duration(fabricating)}`,
+            }),
+            element('h4', { textContent: 'Materials (refined m³)' }),
+            table(
+                [
+                    'Material',
+                    'Need',
+                    ['Have', 'Everything you hold. (+ ) is in your jobs, not collected yet'],
+                    ['Short', 'Need, less what you have and what is in production'],
+                    'Where',
+                ],
+                plan.materials.map((entry) => {
+                    return row([
+                        words(entry.id),
+                        amount(entry.needed),
+                        holding(entry.id, 'refined', entry.refined + entry.ore, entry.coming),
+                        element('span', { textContent: amount(entry.short), className: entry.short ? '' : 'ready' }),
+                        element('div', {}, sources(entry)),
+                    ]);
+                })
+            ),
+            element('h4', { textContent: 'Jobs, in order' }),
+            table(
+                ['Item', ['Type', 'Printed or fabricated'], ['Make', 'How many are still to be made'], 'Have'],
+                plan.jobs.map((job) =>
+                    row([
+                        words(job.id),
+                        job.kind === 'p' ? 'Print' : 'Fabricate',
+                        String(job.make),
+                        holding(job.id, 'printed', job.have, job.coming),
+                    ])
+                )
+            ),
+            element('p', { className: 'muted', textContent: `Counted: ${plan.places.join(', ')}.` }),
+            element('p', {
+                className: 'muted',
+                textContent: 'Skill levels, design packages, blueprints and fees are not checked.',
+            })
+        );
+        return content;
+    }
+
+    function droneContent() {
+        const mining = data.mining;
+        if (!mining?.lasers.length) {
+            return [element('p', { textContent: 'No mining laser seen yet. Reload the game with a laser fitted.' })];
+        }
+        const materials = [...new Set(mining.lasers.flatMap((laser) => laser.materials ?? []))];
+        const material = materials.includes(ui.material)
+            ? ui.material
+            : materials.includes(mining.material)
+              ? mining.material
+              : materials[0];
+        const rate = miningRate(material);
+        const drones = fleetStats();
+        const limit = Math.min(2 + Math.floor(mining.operatorLevel / 10), mining.bayCapacity);
+        const max = sustainableDistance(drones, rate);
+
+        const choose = (options, value, onChange) => {
+            const select = element(
+                'select',
+                {},
+                options.map(([key, textContent]) => element('option', { value: key, textContent }))
+            );
+            select.value = value;
+            select.addEventListener('change', () => onChange(select.value));
+            return select;
+        };
+        const number = (value, properties, onChange) => {
+            const input = element('input', { type: 'number', min: '0', value, ...properties });
+            input.style.width = '6em';
+            input.addEventListener('change', () => onChange(input.value));
+            return input;
+        };
+        const changeFleet = (change) => {
+            const next = fleet().map((entry) => ({ ...entry }));
+            change(next);
+            setUi({ fleet: next });
+        };
+
+        // Drops your what-if choices, so the fleet, distance and material follow the game again
+        const reset = element('button', { textContent: 'Use my current stats' });
+        reset.addEventListener('click', () => setUi({ fleet: null, distance: '', material: null }));
+
+        const fleetRowsShown = fleet().map((entry, index) => {
+            const remove = element('button', { textContent: '✕', title: 'Remove' });
+            remove.addEventListener('click', () => changeFleet((next) => next.splice(index, 1)));
+            return row([
+                choose(
+                    Object.entries(DRONES).map(([id, drone]) => [id, drone.name]),
+                    entry.id,
+                    (id) => changeFleet((next) => (next[index].id = id))
+                ),
+                number(entry.qty, { step: '1' }, (qty) =>
+                    changeFleet((next) => (next[index].qty = Math.max(0, Math.floor(Number(qty) || 0))))
+                ),
+                remove,
+            ]);
+        });
+        const add = element('button', { textContent: '+ Add drone type' });
+        add.addEventListener('click', () =>
+            changeFleet((next) => next.push({ id: 'hauling_drone_t1_capacity', qty: 1 }))
+        );
+
+        const automatic = homeDistance(data.position ?? mining.home ?? { x: 0, y: 0 });
+        const distance = ui.distance === '' ? (automatic ?? 0) : Math.max(0, Number(ui.distance) || 0);
+        const carried = hauling(drones, distance);
+        const flying = drones.filter((drone) => distance > 0 && distance <= drone.range);
+        const fuel = flying.reduce((sum, drone) => sum + ((drone.qty * drone.burn) / drone.seconds) * 3600, 0);
+        const line = (textContent, className = '') => element('p', { textContent, className });
+        const results = [
+            element('h4', { textContent: `Sustainable up to ${max.toFixed(2)} distance` }),
+            line(`Mining ${words(material)}: ${rate.toFixed(3)} m³/s`),
+            element('p', {}, [
+                'At distance ',
+                number(ui.distance, { step: 'any', placeholder: distance.toFixed(2) }, (value) =>
+                    setUi({ distance: value })
+                ),
+                ` hauling ${carried.toFixed(3)} m³/s, fuel ${fuel.toFixed(2)} m³/h flying nonstop`,
+            ]),
+        ];
+        if (carried >= rate || distance === 0) results.push(line('Drones keep up.', 'ready'));
+        else if (mining.cargo) results.push(line(`An empty hold fills in ${duration(mining.cargo / (rate - carried))}.`));
+        results.push(
+            table(
+                ['Drone', 'Load m³', 'Round trip', 'Fuel/trip m³'],
+                drones.map((drone) =>
+                    row([
+                        `${drone.name} × ${drone.qty}`,
+                        drone.cargo.toFixed(1),
+                        distance <= drone.range ? duration(2 * distance * drone.seconds) : 'out of range',
+                        (2 * distance * drone.burn).toFixed(2),
+                    ])
+                )
+            )
+        );
+
+        const count = drones.reduce((sum, drone) => sum + drone.qty, 0);
+        if (!mining.bayCapacity) results.push(line('You have no drone bay fitted. This is a plan.', 'muted'));
+        else if (count > limit) results.push(line(`You can run ${limit} drones at most right now.`, 'muted'));
+        if (drones.some((drone) => drone.tier > mining.shipTier)) {
+            results.push(line('Some drones are above your ship tier.', 'muted'));
+        }
+
+        return [
+            reset,
+            element('p', {}, [
+                `${mining.lasers.map((laser) => laser.name).join(', ')}, mining `,
+                choose(
+                    materials.map((id) => [id, words(id)]),
+                    material,
+                    (value) => setUi({ material: value })
+                ),
+            ]),
+            table(['Drone type', 'Quantity', ''], fleetRowsShown),
+            add,
+            ...results,
+        ];
+    }
+
+    function asteroidRows() {
+        const terms = ui.search.toLowerCase().split(/\s+/).filter(Boolean);
+        const rows = Object.values(data.asteroids).flatMap((asteroid) =>
+            asteroid.deposits
+                .filter((deposit) => deposit.mass >= MIN_MASS)
+                .map((deposit) => ({
+                    ...deposit,
+                    x: asteroid.x,
+                    y: asteroid.y,
+                    asteroidId: asteroid.id,
+                    seenAt: asteroid.seenAt,
+                    distance: data.position
+                        ? Math.hypot(asteroid.x - data.position.x, asteroid.y - data.position.y)
+                        : null,
+                }))
+        );
+        return rows.filter((entry) =>
+            terms.every((term) => `${entry.material} ${entry.x},${entry.y}`.includes(term))
+        );
+    }
+
+    /** Output, how long it lasts, fuel and storage for mining one deposit nonstop from home */
+    function nonstopFigures(entry, drones) {
+        const id = entry.material.replace(/ /g, '_');
+        const rate = miningRate(id);
+        const perHour = rate * 3600;
+        const distance = homeDistance(entry);
+
+        const already = data.mining.asteroidId === entry.asteroidId && data.mining.material === id;
+        const drain = already ? Math.max(entry.drain ?? 0, rate) : (entry.drain ?? 0) + rate;
+        const lasts = entry.mass / drain;
+
+        const flying = drones.filter((drone) => distance <= drone.range);
+        const burnPerSecond = flying.reduce((sum, drone) => sum + (drone.qty * drone.burn) / drone.seconds, 0);
+        // Fuel is only spent on the trips needed to carry what you dig
+        const fuelPerHour = distance > 0 ? (burnPerSecond / hauling(drones, distance)) * perHour : 0;
+
+        const lines = [
+            `Per hour: ${Math.round(perHour).toLocaleString()} m³ ore, ${(perHour * entry.quality).toFixed(1)} m³ refined`,
+            `Lasts: ${duration(lasts)}${drain - rate > 0.001 ? ', counting other miners' : ''}` +
+                ` (${Math.round(rate * lasts).toLocaleString()} m³ for you)`,
+            `Drone fuel: ${fuelPerHour.toFixed(2)} m³ per hour, ${((fuelPerHour * lasts) / 3600).toFixed(1)} m³ in all`,
+        ];
+        const home = Object.values(data.stations).find(
+            (station) => station.x === data.mining.home.x && station.y === data.mining.home.y
+        );
+        if (home?.room === undefined) {
+            lines.push('Storage: not checked. Open your home station in the game.');
+        } else {
+            const fills = home.room / rate;
+            lines.push(
+                `Storage at ${home.name}: room for ${Math.round(home.room).toLocaleString()} m³, ` +
+                    (fills < lasts ? `full in ${duration(fills)}, then drones wait` : 'enough for all of it')
+            );
+        }
+        return lines;
+    }
+
+    // ---------------------------------------------------------------- How long mining will last
+
+    /** Seconds until each thing that can end the current mining run, worked out fresh each time */
+    function miningOutlook() {
+        const mining = data.mining;
+        const material = mining?.material;
+        const rate = material ? miningRate(material) : null;
+        if (!(rate > 0) || mining.paused || mining.lasersMining > 1 || /^(unrefined|derelict)/.test(material)) return null;
+        const now = serverNow();
+
+        const sameOre = (mining.slots ?? []).filter((slot) => slot.itemId === material && slot.kind === 'raw');
+        const holdFree =
+            sameOre.reduce((sum, slot) => sum + Math.max(0, mining.slotVolume - slot.amount), 0) +
+            Math.max(0, mining.slotCapacity - mining.usedSlots) * mining.slotVolume;
+
+        // Drones that are really set to carry this ore, and are not stuck
+        const { droneSpeed = 1, droneCapacity = 1, droneFuel = 1 } = mining.multipliers;
+        const carries = mining.haulOre === 'all' || mining.haulOre === material;
+        const enabled = (mining.drones ?? []).filter((drone) => carries && drone.enabled && DRONES[drone.itemId]);
+        const notes = [];
+        const station = mining.unload ? data.stations[mining.unload.id] : null;
+        const distance =
+            data.position && mining.unload
+                ? Math.hypot(mining.unload.x - data.position.x, mining.unload.y - data.position.y)
+                : null;
+        const held = sameOre.reduce((sum, slot) => sum + slot.amount, 0);
+        const running = enabled.filter((drone) => {
+            const spec = DRONES[drone.itemId];
+            if (drone.state !== 'docked') return true;
+            if (drone.waitReason !== 'cargo') {
+                notes.push(`A drone is not leaving: ${words(drone.waitReason ?? 'unknown reason')}`);
+            } else if (distance !== null && 2 * distance * spec.burn * droneFuel > spec.tank) {
+                notes.push('A drone cannot make this round trip on one tank');
+            } else if (held + holdFree < spec.cargo * droneCapacity) {
+                notes.push('Your hold cannot fit a full drone load, so that drone never leaves');
+            } else return true;
+            return false;
+        });
+        if (mining.lasers.some((laser) => laser.power)) notes.push('Laser fuel cartridges are not counted');
+        let haul = 0;
+        let burn = 0; // m³ of fuel per second while flying without a pause
+        if (distance !== null) {
+            for (const { itemId } of running) {
+                const drone = DRONES[itemId];
+                const seconds = drone.seconds / droneSpeed;
+                haul += (drone.cargo * droneCapacity) / (2 * Math.max(distance, 1e-9) * seconds);
+                burn += (drone.burn * droneFuel) / seconds;
+            }
+        }
+        const hauling = haul > 0;
+        // How long the hold lasts once nothing, or not enough, is being carried away
+        const overflow = hauling && haul < rate ? holdFree / (rate - haul) : null;
+
+        const causes = [];
+        const asteroid = Object.values(data.asteroids).find((entry) => entry.id && entry.id === mining.asteroidId);
+        const deposit = asteroid?.deposits.find((entry) => entry.material.replace(/ /g, '_') === material);
+        if (deposit) {
+            const drain = Math.max(deposit.drain ?? 0, rate);
+            const left = deposit.mass - drain * Math.max(0, now - (asteroid.sampledAt ?? asteroid.seenAt));
+            causes.push({
+                name: 'Asteroid runs out',
+                stops: Math.max(0, left / drain),
+                detail: `${Math.max(0, Math.round(left)).toLocaleString()} m³ ${words(material)} left`,
+            });
+        }
+
+        if (!hauling) {
+            causes.push({ name: 'Cargo hold full', stops: holdFree / rate, detail: `${holdFree.toFixed(1)} m³ free` });
+        } else {
+            // After the drones stop, mining carries on until the hold is full
+            const holdAfter = holdFree / rate;
+            if (overflow !== null) {
+                causes.push({ name: 'Cargo hold full', stops: overflow, detail: 'your drones carry less than you mine' });
+            }
+            if (station?.storage) {
+                // Station figures only arrive when the game sends them, so count down from then
+                const since = Math.min(...running.map((drone) => drone.enabledAt ?? now));
+                const elapsed = Math.max(0, now - Math.max(station.storageAt, since));
+                const perSecond = haul > rate ? (burn * rate) / haul : burn;
+                const stationFuel = station.storage
+                    .filter((item) => item.id === mining.fuelType && item.kind === 'refined')
+                    .reduce((sum, item) => sum + item.amount, 0);
+                const shipFuel = (mining.slots ?? [])
+                    .filter((slot) => slot.itemId === mining.fuelType)
+                    .reduce((sum, slot) => sum + slot.amount, 0);
+                const tanks = running.reduce((sum, drone) => sum + (drone.fuel ?? 0), 0);
+                const fuel = Math.max(0, stationFuel - perSecond * elapsed) + shipFuel + tanks;
+                if (perSecond > 0) {
+                    causes.push({
+                        name: `Drones run out of ${words(mining.fuelType)}`,
+                        stops: fuel / perSecond + holdAfter,
+                        detail: `about ${fuel.toFixed(1)} m³ left, then the hold fills`,
+                    });
+                }
+                if (station.room !== undefined) {
+                    const room = Math.max(0, station.room - Math.min(haul, rate) * elapsed);
+                    causes.push({
+                        name: `${station.name ?? 'Station'} storage full`,
+                        stops: room / Math.min(haul, rate) + holdAfter,
+                        detail: `room for about ${Math.round(room).toLocaleString()} m³, then the hold fills`,
+                    });
+                }
+            }
+        }
+        causes.sort((a, b) => a.stops - b.stops);
+        return { material, causes, notes, station: hauling ? station : null, hauling };
+    }
+
+    /** The live block at the top of the panel */
+    function showMining() {
+        if (!view) return;
+        const outlook = miningOutlook();
+        view.miningBar.hidden = !outlook?.causes.length;
+        if (view.miningBar.hidden) return;
+        const [first, ...rest] = outlook.causes;
+        const line = (textContent, className = '') => element('div', { textContent, className });
+        const lines = [
+            line(
+                first.stops > 0
+                    ? `Mining ${words(outlook.material)} stops in ${duration(first.stops)}: ${first.name}`
+                    : `Mining ${words(outlook.material)} should have stopped: ${first.name}`,
+                'title'
+            ),
+        ];
+        if (!ui.collapsed) {
+            lines.push(line(first.detail, 'muted'));
+            for (const cause of rest) {
+                lines.push(line(`${cause.name} in ${duration(cause.stops)} (${cause.detail})`, 'muted'));
+            }
+            lines.push(...outlook.notes.map((note) => line(note, 'muted')));
+            if (outlook.hauling) {
+                const { station } = outlook;
+                lines.push(
+                    line(
+                        station?.storage
+                            ? `Station figures estimated from ${duration(serverNow() - station.storageAt)} ago`
+                            : 'Open your drop-off station to include fuel and storage',
+                        'muted'
+                    )
+                );
+            }
+        }
+        view.miningBar.replaceChildren(...lines);
+    }
+
+    // ---------------------------------------------------------------- Map highlight
+    // Only draws an outline over the map. Moving the map and clicking are left to you.
+
+    let target = null; // { x, y } being highlighted
+    let framing = false; // Whether the outline is being redrawn each frame
+
+    function setTarget(point) {
+        target = point;
+        showTarget();
+        if (target && !framing) follow();
+    }
+
+    /** Redraws every frame while there is a target, so that the outline stays on its tile as you drag */
+    function follow() {
+        framing = Boolean(target);
+        if (!framing) return;
+        showTarget();
+        requestAnimationFrame(follow);
+    }
+
+    /**
+     * The map is a picture on a canvas, so where a tile is drawn has to be worked out. This reads (never changes)
+     * the centre, drag amount and tile size the game's map component is using.
+     * @returns {object|null} Null when the map is not on screen or cannot be read
+     */
+    function mapView() {
+        const canvas = page.document.querySelector('.map-viewport canvas');
+        if (!canvas?.clientWidth) return null;
+        let fiber = canvas[Object.keys(canvas).find((key) => key.startsWith('__reactFiber$'))];
+        while (fiber && !(fiber.memoizedProps?.center && fiber.memoizedProps.dragOffset)) fiber = fiber.return;
+        const props = fiber?.memoizedProps;
+        const camera = props?.mapCamera?.current ?? props;
+        const size = camera?.cellSize ?? props?.cellSize;
+        if (!size) return null;
+        const box = canvas.getBoundingClientRect();
+        const scale = box.width / canvas.clientWidth; // The game can zoom its whole interface
+        return { box, center: camera.center, offset: camera.dragOffset, size, scale };
+    }
+
+    /** Outlines the target tile, or says which way to move the map to reach it */
+    function showTarget() {
+        if (!view) return;
+        view.targetBar.hidden = !target;
+        view.outline.hidden = true;
+        if (!target) return;
+        const map = mapView();
+        let where = 'open the map to see it';
+        if (map) {
+            const { box, center, offset, size, scale } = map;
+            const side = size * scale;
+            const x = box.left + box.width / 2 + (offset.x + (target.x - center.x) * size) * scale;
+            const y = box.top + box.height / 2 + (offset.y - (target.y - center.y) * size) * scale;
+            if (x > box.left && x < box.right && y > box.top && y < box.bottom) {
+                where = 'outlined on the map';
+                view.outline.hidden = false;
+                Object.assign(view.outline.style, {
+                    left: `${x - side / 2}px`,
+                    top: `${y - side / 2}px`,
+                    width: `${side}px`,
+                    height: `${side}px`,
+                });
+            } else {
+                const middleX = center.x + Math.floor(-offset.x / size + 0.5);
+                const middleY = center.y - Math.floor(-offset.y / size + 0.5);
+                const moves = [];
+                const [dx, dy] = [target.x - middleX, target.y - middleY];
+                if (dx) moves.push(`${Math.abs(dx)} ${dx > 0 ? 'right' : 'left'}`);
+                if (dy) moves.push(`${Math.abs(dy)} ${dy > 0 ? 'up' : 'down'}`);
+                where = `move the map ${moves.join(', ')}`;
+            }
+        }
+        const text = `(${target.x}, ${target.y}): ${where}`;
+        if (view.targetText.textContent !== text) view.targetText.textContent = text;
+    }
+
+    let press = null; // Where a press on the outlined tile began
+
+    const onTarget = (event) => {
+        const map = target && event.target.closest?.('.map-viewport') && mapView();
+        if (!map) return false;
+        const { box, center, offset, size, scale } = map;
+        const x = center.x + Math.floor(((event.clientX - box.left - box.width / 2) / scale - offset.x) / size + 0.5);
+        const y = center.y - Math.floor(((event.clientY - box.top - box.height / 2) / scale - offset.y) / size + 0.5);
+        return x === target.x && y === target.y;
+    };
+
+    /** Clicking the outlined tile removes the outline. Dragging the map from it does not. Events are only watched. */
+    function watchTileClicks() {
+        const listen = (type, handler) => window.addEventListener(type, handler, true);
+        listen('pointerdown', (event) => {
+            press = event.button === 0 && onTarget(event) ? { x: event.clientX, y: event.clientY } : null;
+        });
+        listen('pointerup', (event) => {
+            if (press && Math.hypot(event.clientX - press.x, event.clientY - press.y) < 6) setTarget(null);
+            press = null;
+        });
+    }
+
+    /** Coordinates that highlight their tile when clicked */
+    function coordinates({ x, y }) {
+        const node = element('span', {
+            className: 'explained',
+            textContent: `${x}, ${y}`,
+            title: 'Click to outline this tile on the map. Click here or the tile to remove the outline.',
+        });
+        node.addEventListener('click', () => setTarget(target?.x === x && target?.y === y ? null : { x, y }));
+        return node;
+    }
+
+    function asteroidContent() {
+        const rows = asteroidRows();
+        if (!rows.length) {
+            return [element('p', { textContent: ui.search ? 'No matching deposits.' : 'No asteroids seen yet.' })];
+        }
+        const drones = data.mining ? fleetStats() : [];
+        const sustained = (entry) => {
+            const id = entry.material.replace(/ /g, '_');
+            const rate = miningRate(id);
+            const distance = homeDistance(entry);
+            return rate !== null && distance !== null && distance <= sustainableDistance(drones, rate);
+        };
+        let marked = false;
+        const depositKey = (entry) => `${entry.x},${entry.y},${entry.material}`;
+        const nonstop = (entry) => {
+            marked = true;
+            const name = element('span', {
+                className: 'ready explained',
+                textContent: `∞ ${words(entry.material)}`,
+                title:
+                    `∞ = nonstop mining. Your drone plan (Drones tab) can haul ${words(entry.material)} from here ` +
+                    `as fast as you mine it. Measured from your home station: ${homeDistance(entry).toFixed(1)} away. ` +
+                    'Click for output per hour and how long it lasts.',
+            });
+            name.addEventListener('click', () => {
+                if (!openDeposits.delete(depositKey(entry))) openDeposits.add(depositKey(entry));
+                render();
+            });
+            return name;
+        };
+        const { cargo } = data.mining ?? {};
+        // Refining returns the ore's quality as a share of its volume
+        const yielded = (entry) =>
+            cargo
+                ? (Math.min(cargo, entry.mass) * entry.quality).toFixed(1)
+                : unknown('Your cargo size has not been seen yet');
+        const nearest = (a, b) => (a.distance ?? 0) - (b.distance ?? 0) || b.quality - a.quality;
+        const refined = (entry) => (cargo ? Math.min(cargo, entry.mass) * entry.quality : 0);
+        // Each column's order on the first click. A second click reverses it.
+        const columns = {
+            material: {
+                arrow: '▲',
+                order: (a, b) => sustained(b) - sustained(a) || a.material.localeCompare(b.material) || nearest(a, b),
+            },
+            mass: { arrow: '▼', order: (a, b) => b.mass - a.mass },
+            quality: { arrow: '▼', order: (a, b) => b.quality - a.quality },
+            at: { arrow: '▲', order: (a, b) => a.x - b.x || a.y - b.y },
+            distance: { arrow: '▲', order: nearest },
+            flight: { arrow: '▲', order: nearest },
+            yield: { arrow: '▼', order: (a, b) => refined(b) - refined(a) },
+            seen: { arrow: '▲', order: (a, b) => b.seenAt - a.seenAt },
+        };
+        const sortBy = columns[ui.sort] ? ui.sort : 'distance';
+        rows.sort(columns[sortBy].order);
+        if (ui.sortReverse) rows.reverse();
+
+        const shown = rows.slice(0, MAX_ROWS).flatMap((entry) => {
+            const main = row([
+                sustained(entry) ? nonstop(entry) : words(entry.material),
+                Math.round(entry.mass).toLocaleString(),
+                `${(entry.quality * 100).toFixed(1)}%`,
+                coordinates(entry),
+                distanceCell(entry.distance),
+                flightCell(entry.distance),
+                yielded(entry),
+                ageCell(entry.seenAt),
+            ]);
+            if (!sustained(entry) || !openDeposits.has(depositKey(entry))) return [main];
+            const figures = nonstopFigures(entry, drones).map((textContent) => element('div', { textContent }));
+            return [main, element('tr', {}, [element('td', { colSpan: 8, className: 'muted' }, figures)])];
+        });
+        const heading = (key, text, explanation) => {
+            const active = key === sortBy;
+            const flipped = { '▲': '▼', '▼': '▲' }[columns[key].arrow];
+            const arrow = active ? ` ${ui.sortReverse ? flipped : columns[key].arrow}` : '';
+            return [
+                `${text}${arrow}`,
+                `${explanation}. Click to sort by this; click again to reverse. ▲ lowest first, ▼ highest first.`,
+                () => setUi({ sort: key, sortReverse: active && !ui.sortReverse }),
+            ];
+        };
+        const headings = [
+            heading('material', 'Material', 'Sorts ∞ (nonstop) deposits to the top, then by name'),
+            heading('mass', 'Mass', 'm³ left in the deposit'),
+            heading('quality', 'Quality', 'Share of the ore that refines into material'),
+            heading('at', 'At', 'Map coordinates (x, y)'),
+            heading('distance', 'Dist', 'Distance from where you are now'),
+            heading('flight', 'Flight', 'Flying time from where you are now with your current engine'),
+            heading('yield', 'Yield', `Refined m³ from filling an empty hold (${cargo ?? '?'} m³) with this ore`),
+            heading('seen', 'Seen', 'How long since the game last sent this asteroid'),
+        ];
+        const content = [table(headings, shown)];
+        if (marked) {
+            content.unshift(element('p', { className: 'muted', textContent: '∞ = your drones can keep up from home. Click one for figures.' }));
+        }
+        if (rows.length > shown.length) {
+            content.push(element('p', { textContent: `Showing ${shown.length} of ${rows.length}. Search to narrow.` }));
+        }
+        return content;
+    }
+
+    function render() {
+        if (!view) return;
+        timers = [];
+        for (const [name, button] of Object.entries(view.tabs)) button.className = ui.tab === name ? 'active' : '';
+        view.toggle.textContent = ui.collapsed ? '+' : '–';
+        view.toggle.title = ui.collapsed ? 'Expand the panel' : 'Collapse the panel';
+        view.filters.hidden = ui.collapsed || ui.tab !== 'asteroids';
+        view.stationFilters.hidden = ui.collapsed || ui.tab !== 'stations';
+        view.body.hidden = ui.collapsed;
+        const content = { production: productionContent, asteroids: asteroidContent, stations: stationContent, drones: droneContent, craft: craftContent };
+        view.body.replaceChildren(...(content[ui.tab] ?? productionContent)());
+        showMining();
+    }
+
+    /** Rebuilding on every message would interrupt scrolling and clicks, so only do it on a real change */
+    function renderIfChanged() {
+        // Only what the open tab shows, so that mining updates do not take focus from the drone inputs.
+        // Rounded so that routine mining and clock updates do not rebuild the table every time.
+        const shownData = {
+            production: [data.jobs],
+            asteroids: [data.position, data.asteroids, data.mining],
+            drones: [data.position, data.mining],
+            stations: [data.position, data.stations, data.jobs, data.mining?.flightSeconds],
+            // Leaves out routine mining changes, which would close the item list while you are choosing
+            craft: [
+                data.position,
+                data.jobs,
+                Object.values(data.stations).map((station) => station.storage),
+                Object.keys(data.asteroids),
+            ],
+        };
+        const signature = JSON.stringify([ui.tab, shownData[ui.tab]], (key, value) => {
+            if (key === 'slots' || key === 'usedSlots' || key === 'drones') return undefined;
+            if (['seenAt', 'checkedAt', 'storageAt'].includes(key)) return Math.floor(value / 60);
+            return key === 'mass' ? Math.round(value / 10) : value;
+        });
+        if (signature === shownSignature) return;
+        shownSignature = signature;
+        render();
+    }
+
+    function setUi(changes) {
+        Object.assign(ui, changes);
+        save(UI_KEY, ui);
+        render();
+    }
+
+    function place(panel) {
+        const clamp = (value, max) => Math.min(Math.max(0, value), Math.max(0, max));
+        panel.style.left = `${clamp(ui.x, window.innerWidth - 100)}px`;
+        panel.style.top = `${clamp(ui.y, window.innerHeight - 30)}px`;
+    }
+
+    function makeMovable(panel, handle) {
+        handle.addEventListener('pointerdown', (down) => {
+            if (down.button !== 0 || down.target.tagName === 'BUTTON') return;
+            const startX = down.clientX - panel.offsetLeft;
+            const startY = down.clientY - panel.offsetTop;
+            const move = (event) => {
+                ui.x = event.clientX - startX;
+                ui.y = event.clientY - startY;
+                place(panel);
+            };
+            const up = () => {
+                window.removeEventListener('pointermove', move);
+                window.removeEventListener('pointerup', up);
+                Object.assign(ui, { x: panel.offsetLeft, y: panel.offsetTop });
+                save(UI_KEY, ui);
+            };
+            window.addEventListener('pointermove', move);
+            window.addEventListener('pointerup', up);
+            down.preventDefault();
+        });
+    }
+
+    // The one thing here that operates the game rather than reading it: the refine dialog's own max button.
+    // It only fills the amount. Queuing the job is always left to you.
+    const maxedInputs = new WeakSet();
+
+    function pressMaxOnRefine() {
+        if (!ui.autoMax) return;
+        const input = document.querySelector('input[data-crafting-amount]');
+        if (!input || maxedInputs.has(input) || Number(input.value) !== 0) return;
+        const button = input.closest('label')?.parentElement?.querySelector('.station-amount-slider button');
+        if (!button || button.disabled) return;
+        maxedInputs.add(input); // Once per dialog, so you can still clear or change the amount
+        button.click();
+    }
+
+    // ---------------------------------------------------------------- Time to fill, on the ship's cargo tiles
+    // Adds text to the Inventory screen. Amounts are read from the tiles, so the times match what they show.
+
+    /** Adds, updates or (with no text) removes a note of ours inside a game element */
+    function note(parent, text, title, style) {
+        let node = parent.querySelector(':scope > [data-orefarer-note]');
+        if (!text) {
+            node?.remove();
+            return;
+        }
+        if (!node) {
+            node = parent.appendChild(element('span', { title }));
+            node.setAttribute('data-orefarer-note', '');
+            node.style.cssText = style;
+        }
+        if (node.textContent !== text) node.textContent = text;
+        if (node.title !== title) node.title = title;
+    }
+
+    /** What the drones mean for the hold: whether they are emptying it, and anything worth saying about that */
+    function droneOutlook(material, held, rate) {
+        const mining = data.mining;
+        if (mining.haulOre !== 'all' && mining.haulOre !== material) return { hauling: false, line: '' };
+        const running = (mining.drones ?? []).filter((drone) => drone.enabled && DRONES[drone.itemId]);
+        const blocked = running.find((drone) => drone.state === 'docked' && drone.waitReason !== 'cargo');
+        const hauling = running.some((drone) => drone.state !== 'docked' || drone.waitReason === 'cargo');
+        const waiting = running.find((drone) => drone.state === 'docked' && drone.waitReason === 'cargo');
+        if (waiting) {
+            const load = DRONES[waiting.itemId].cargo * (mining.multipliers.droneCapacity ?? 1);
+            return { hauling, line: `Drone leaves in ${duration(Math.ceil(Math.max(0, load - held) / rate))}` };
+        }
+        if (hauling) return { hauling, line: 'Drone hauling' };
+        return { hauling, line: blocked?.waitReason ? `Drone not leaving: ${words(blocked.waitReason)}` : '' };
+    }
+
+    function showFillTimes() {
+        const grid = document.querySelector('.cargo-slot-grid[aria-label="Ship inventory slots"]');
+        if (!grid) return;
+        const tiles = [...grid.querySelectorAll(':scope > .cargo-slot')];
+        const material = data.mining?.material;
+        const rate = material ? miningRate(material) : null;
+        // Only the cases that have been checked: one laser mining a plain ore
+        const known =
+            rate > 0 && !data.mining.paused && data.mining.lasersMining <= 1 && !/^(unrefined|derelict)/.test(material);
+        const oreName = material === 'water' ? 'ice' : `${words(material).toLowerCase()} ore`;
+
+        let held = 0;
+        const matching = [];
+        const empty = [];
+        for (const tile of tiles) {
+            const text = tile.querySelector('.cargo-slot-amount')?.textContent ?? '';
+            const [amount, size] = (text.match(/[\d.,]+/g) ?? []).map((part) => Number(part.replace(/,/g, '')));
+            const slot = { tile, amount, size };
+            const label = (tile.getAttribute('aria-label') ?? '').toLowerCase();
+            if (!tile.dataset.category && amount === 0) empty.push(slot);
+            else if (tile.dataset.category === 'raw' && label.includes(`: ${oreName},`)) {
+                held += amount;
+                matching.push(slot);
+            }
+        }
+
+        const drone = known ? droneOutlook(material, held, rate) : { hauling: false, line: '' };
+        // The game tops up stacks of the same ore first, then takes empty slots in order
+        const order = known ? [...matching, ...empty].filter((slot) => slot.size > slot.amount) : [];
+        const times = new Map();
+        let seconds = 0;
+        for (const slot of order) {
+            seconds += (slot.size - slot.amount) / rate;
+            times.set(slot.tile, duration(Math.ceil(seconds)));
+        }
+        const tileStyle = 'position:absolute;left:6px;top:32px;font-size:9px;color:#ffd54a;';
+        for (const tile of tiles) {
+            const time = times.get(tile);
+            note(
+                tile,
+                time && (drone.hauling ? 'Drone hauling' : `full ${time}`),
+                drone.hauling
+                    ? 'Your drone is taking this ore, so no fill time is shown'
+                    : `Time from now until this slot is full of ${oreName}`,
+                tileStyle
+            );
+        }
+
+        const heading = grid.parentElement.querySelector('.inventory-heading');
+        if (!heading) return;
+        const total = !known
+            ? ''
+            : drone.hauling
+              ? drone.line
+              : [order.length ? `Hold full in ${duration(Math.ceil(seconds))}` : 'Hold full', drone.line]
+                    .filter(Boolean)
+                    .join(' · ');
+        note(
+            heading,
+            total,
+            `Mining ${oreName} at ${rate?.toFixed(3)} m³/s. A drone leaves once you hold a full load for it.`,
+            'flex-basis:100%;font-size:12px;color:#ffd54a;'
+        );
+    }
+
+    // ---------------------------------------------------------------- Page snapshot (Alt+Shift+D)
+
+    // Chat, access keys and email, by the game's own class names, plus anything that is not layout
+    const LEAVE_OUT =
+        'script, style, noscript, iframe, [data-orefarer-tracker], [class*="chat-"], .player-access-key, ' +
+        '.access-key-help, .account-email, .pro-email-tooltip, .email-auth-form';
+
+    /** A copy of the screen's markup for troubleshooting. Saved to your computer only. */
+    function snapshotText() {
+        const copy = document.body.cloneNode(true);
+        copy.querySelectorAll(LEAVE_OUT).forEach((node) => node.remove());
+        const live = [...document.body.querySelectorAll('input, textarea')].filter((node) => !node.closest(LEAVE_OUT));
+        copy.querySelectorAll('input, textarea').forEach((node, index) => {
+            // Only amounts are kept. Anything else typed is dropped.
+            const source = live[index];
+            const amount =
+                source && (source.matches('[data-production-amount]') || ['number', 'range'].includes(source.type));
+            node.textContent = '';
+            if (amount) node.setAttribute('value', source.value);
+            else node.removeAttribute('value');
+        });
+        const focused = document.activeElement?.tagName ?? 'none';
+        const header = `<!-- ${new Date().toISOString()} ${window.innerWidth}x${window.innerHeight} focus:${focused} -->`;
+        return `${header}\n${copy.outerHTML}`
+            .replace(/data:[^"')\s]{40,}/g, 'data:[removed]')
+            .replace(/[^\s"'<>@]+@[^\s"'<>@]+\.[a-z]{2,}/gi, '[email removed]')
+            .replace(/[A-Za-z0-9_+=]{32,}/g, '[long value removed]');
+    }
+
+    function saveSnapshot(event) {
+        if (!event.altKey || !event.shiftKey || event.code !== 'KeyD') return;
+        event.preventDefault();
+        event.stopPropagation();
+        const link = document.createElement('a');
+        link.href = URL.createObjectURL(new Blob([snapshotText()], { type: 'text/html' }));
+        link.download = `orefarer-page-${new Date().toISOString().replace(/[:.]/g, '-')}.txt`;
+        link.click();
+        setTimeout(() => URL.revokeObjectURL(link.href), 10000);
+    }
+
+    function buildPanel() {
+        window.addEventListener('keydown', saveSnapshot, true);
+        watchTileClicks();
+        new MutationObserver(pressMaxOnRefine).observe(document.body, { childList: true, subtree: true });
+        const button = (textContent, onClick) => {
+            const node = element('button', { type: 'button', textContent });
+            node.addEventListener('click', onClick);
+            return node;
+        };
+        const productionTab = button('Production', () => setUi({ tab: 'production', collapsed: false }));
+        const asteroidTab = button('Asteroids', () => setUi({ tab: 'asteroids', collapsed: false }));
+        const stationTab = button('Stations', () => setUi({ tab: 'stations', collapsed: false }));
+        const craftTab = button('Craft', () => setUi({ tab: 'craft', collapsed: false }));
+        const droneTab = button('Drones', () => setUi({ tab: 'drones', collapsed: false }));
+        const toggle = button('–', () => setUi({ collapsed: !ui.collapsed }));
+        const bar = element('div', { className: 'bar' }, [
+            element('span', { className: 'title', textContent: 'Tracker', title: 'Option (⌥)+Shift+D on a Mac (Alt+Shift+D elsewhere) saves a snapshot of the page' }),
+            productionTab,
+            asteroidTab,
+            stationTab,
+            droneTab,
+            craftTab,
+            toggle,
+        ]);
+
+        const search = element('input', { type: 'search', placeholder: 'Material or x,y', value: ui.search });
+        search.addEventListener('input', () => setUi({ search: search.value }));
+        const filters = element('div', { className: 'filters' }, [search]);
+        const body = element('div', { className: 'body' });
+        const miningBar = element('div', {
+            className: 'status',
+            hidden: true,
+            title: 'Estimate from your current laser, drones, fuel, storage and asteroid. Storage counts empty slots only.',
+        });
+        const targetText = element('span', { className: 'title' });
+        const clearTarget = button('✕', () => setTarget(null));
+        clearTarget.title = 'Remove the outline';
+        const targetBar = element('div', { className: 'filters', hidden: true }, [targetText, clearTarget]);
+        const stationSearch = element('input', {
+            type: 'search',
+            placeholder: 'Name, service or x,y',
+            value: ui.stationSearch,
+        });
+        stationSearch.addEventListener('input', () => setUi({ stationSearch: stationSearch.value }));
+        const stationSort = element(
+            'select',
+            {},
+            [
+                ['distance', 'Nearest'],
+                ['name', 'Name'],
+            ].map(([value, textContent]) => element('option', { value, textContent }))
+        );
+        stationSort.value = ui.stationSort;
+        stationSort.addEventListener('change', () => setUi({ stationSort: stationSort.value }));
+        const stationFilters = element('div', { className: 'filters' }, [stationSearch, stationSort]);
+
+        // A shadow root keeps the game's styles and ours apart
+        const host = element('div');
+        const panel = element('div', { className: 'panel' }, [bar, miningBar, filters, stationFilters, body, targetBar]);
+        const outline = element('div', { className: 'outline', hidden: true });
+        host.attachShadow({ mode: 'open' }).append(element('style', { textContent: STYLE }), panel, outline);
+        host.setAttribute('data-orefarer-tracker', '');
+        // Typing in the search box must not trigger game shortcuts
+        for (const type of ['keydown', 'keyup', 'keypress']) {
+            host.addEventListener(type, (event) => event.stopPropagation());
+        }
+        document.body.appendChild(host);
+
+        view = { tabs: { production: productionTab, asteroids: asteroidTab, stations: stationTab, drones: droneTab, craft: craftTab }, toggle, filters, stationFilters, body, targetBar, targetText, outline, miningBar };
+        place(panel);
+        makeMovable(panel, bar);
+        window.addEventListener('resize', () => place(panel));
+        render();
+        setInterval(() => {
+            timers.forEach((refresh) => refresh());
+            showFillTimes();
+            showMining();
+        }, 1000);
+    }
+
+    // The dev loader can run this after the page has already loaded
+    if (document.readyState === 'loading') window.addEventListener('DOMContentLoaded', buildPanel);
+    else buildPanel();
+})();
