@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Orefarer Tracker
 // @namespace    orefarer-tools
-// @version      1.6.0
+// @version      1.6.1
 // @description  Tracks your production jobs and asteroid deposits, and plans drone hauling. Sends nothing to the game. Optionally presses max in the refine dialog (off by default).
 // @author       Celasha and Claude, thank you to Bromancing_Llama, creator of the Orefarer Tools wiki and calculators
 // @license      CC-BY-NC-SA-4.0
@@ -328,6 +328,8 @@
         y: 80,
         tab: 'production',
         collapsed: false,
+        width: null, // Panel width and content height in pixels, once you have resized it
+        height: null,
         search: '',
         sort: 'distance',
         sortReverse: false,
@@ -1406,6 +1408,8 @@
         .filters input { flex: 1; min-width: 0; }
         /* Tabs run down the side, so adding one never pushes anything onto another line */
         .panel.collapsed { width: max-content; }
+        .grip { position: absolute; right: 1px; bottom: 0; font-size: 10px; line-height: 12px; color: #6b7585;
+            cursor: nwse-resize; user-select: none; touch-action: none; }
         .collapsed .title { margin-right: 24px; }
         .main { display: flex; border-top: 1px solid #2b313b; }
         .nav { display: flex; flex-direction: column; gap: 4px; padding: 6px; border-right: 1px solid #2b313b; }
@@ -1414,6 +1418,9 @@
         .body { max-height: 50vh; overflow: auto; padding: 0 6px 6px; }
         table { width: 100%; border-collapse: collapse; }
         th, td { text-align: left; padding: 2px 6px 2px 0; border-bottom: 1px solid #2b313b; }
+        /* A narrow panel scrolls tables sideways rather than breaking their lines. Detail rows still wrap */
+        th, td { white-space: nowrap; }
+        td[colspan] { white-space: normal; }
         /* Column headings stay put while their table scrolls. A shadow, as collapsed borders do not move with them */
         th { position: sticky; top: 0; background: #15181d; box-shadow: 0 1px 0 #2b313b; }
         h4 { margin: 8px 0 2px; }
@@ -2713,6 +2720,8 @@
         view.inventoryFilters.hidden = ui.collapsed || ui.tab !== 'inventory';
         view.panel.className = ui.collapsed ? 'panel collapsed' : 'panel'; // Collapsed, it fits its contents
         view.main.hidden = ui.collapsed;
+        view.grip.hidden = ui.collapsed;
+        applySize();
         view.body.hidden = ui.collapsed;
         const content = { production: productionContent, asteroids: asteroidContent, stations: stationContent, drones: droneContent, craft: craftContent, skills: skillsContent, settings: settingsContent, inventory: inventoryContent, ships: shipsContent };
         view.body.replaceChildren(...(content[ui.tab] ?? productionContent)());
@@ -2788,6 +2797,38 @@
         const clamp = (value, max) => Math.min(Math.max(0, value), Math.max(0, max));
         panel.style.left = `${clamp(ui.x, window.innerWidth - 100)}px`;
         panel.style.top = `${clamp(ui.y, window.innerHeight - 30)}px`;
+    }
+
+    const MIN_WIDTH = 420;
+    const MIN_HEIGHT = 150;
+
+    /** The size you chose, kept within the window. Collapsed, the panel fits its contents instead */
+    function applySize() {
+        const width = !ui.collapsed && ui.width ? `${Math.min(ui.width, window.innerWidth - 16)}px` : '';
+        const height = ui.height ? `${Math.min(ui.height, window.innerHeight - 80)}px` : '';
+        Object.assign(view.panel.style, { width, maxWidth: width ? 'none' : '' });
+        Object.assign(view.body.style, { height, maxHeight: height });
+    }
+
+    function makeResizable(panel, body, grip) {
+        grip.addEventListener('pointerdown', (down) => {
+            if (down.button !== 0) return;
+            const start = { x: down.clientX, y: down.clientY, width: panel.offsetWidth, height: body.offsetHeight };
+            const move = (event) => {
+                ui.width = Math.max(MIN_WIDTH, start.width + event.clientX - start.x);
+                ui.height = Math.max(MIN_HEIGHT, start.height + event.clientY - start.y);
+                applySize();
+            };
+            const up = () => {
+                window.removeEventListener('pointermove', move);
+                window.removeEventListener('pointerup', up);
+                save(UI_KEY, ui);
+            };
+            window.addEventListener('pointermove', move);
+            window.addEventListener('pointerup', up);
+            down.preventDefault();
+        });
+        grip.addEventListener('dblclick', () => setUi({ width: null, height: null }));
     }
 
     function makeMovable(panel, handle) {
@@ -3059,7 +3100,12 @@
         ]);
         const column = element('div', { className: 'content' }, [filters, stationFilters, inventoryFilters, body]);
         const main = element('div', { className: 'main' }, [nav, column]);
-        const panel = element('div', { className: 'panel' }, [bar, miningBar, main, targetBar]);
+        const grip = element('div', {
+            className: 'grip',
+            textContent: '◢',
+            title: 'Drag to resize the panel. Double-click to go back to the usual size.',
+        });
+        const panel = element('div', { className: 'panel' }, [bar, miningBar, main, targetBar, grip]);
         const outline = element('div', { className: 'outline', hidden: true });
         host.attachShadow({ mode: 'open' }).append(element('style', { textContent: STYLE }), panel, outline);
         host.setAttribute('data-orefarer-tracker', '');
@@ -3074,9 +3120,10 @@
         }
         document.body.appendChild(host);
 
-        view = { tabs: { production: productionTab, asteroids: asteroidTab, stations: stationTab, drones: droneTab, craft: craftTab, skills: skillTab, settings: settingsTab, inventory: inventoryTab, ships: shipTab }, panel, toggle, main, filters, stationFilters, inventoryFilters, body, targetBar, targetText, outline, miningBar, host };
+        view = { tabs: { production: productionTab, asteroids: asteroidTab, stations: stationTab, drones: droneTab, craft: craftTab, skills: skillTab, settings: settingsTab, inventory: inventoryTab, ships: shipTab }, panel, grip, toggle, main, filters, stationFilters, inventoryFilters, body, targetBar, targetText, outline, miningBar, host };
         place(panel);
         makeMovable(panel, bar);
+        makeResizable(panel, body, grip);
         window.addEventListener('resize', () => place(panel));
         render();
         setInterval(() => {
