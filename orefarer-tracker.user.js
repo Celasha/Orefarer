@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Orefarer Tracker
 // @namespace    orefarer-tools
-// @version      1.7.2
+// @version      1.7.3
 // @description  Tracks your production jobs and asteroid deposits, and plans drone hauling. Sends nothing to the game. Optionally presses max in the refine dialog (off by default).
 // @author       Celasha and Claude, thank you to Bromancing_Llama, creator of the Orefarer Tools wiki and calculators
 // @license      CC-BY-NC-SA-4.0
@@ -21,6 +21,7 @@
 (function () {
     'use strict';
 
+    const VERSION = '1.7.3'; // Shown under Settings. Keep the same as @version above
     const DATA_KEY = 'orefarerTracker.data';
     const UI_KEY = 'orefarerTracker.ui';
     const SERVICES = { refiners: 'Refine', '3d_printers': 'Print', factories: 'Fabricate' };
@@ -1565,6 +1566,7 @@
                 "Fills in the largest amount when the refine dialog opens, by pressing the dialog's own max button. " +
                     'It never queues or submits. This operates the game, so it goes beyond a read-only script: use it at your own risk.'
             ),
+            element('p', { className: 'muted small', textContent: `Orefarer Tracker ${VERSION}` }),
         ];
     }
 
