@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Orefarer Tracker
 // @namespace    orefarer-tools
-// @version      1.8.1
+// @version      1.9.0
 // @description  Tracks your production jobs and asteroid deposits, and plans drone hauling. Sends nothing to the game. Optionally presses max in the refine dialog (off by default).
 // @author       Celasha and Claude, thank you to Bromancing_Llama, creator of the Orefarer Tools wiki and calculators
 // @license      CC-BY-NC-SA-4.0
@@ -21,7 +21,7 @@
 (function () {
     'use strict';
 
-    const VERSION = '1.8.1'; // Shown under Settings. Keep the same as @version above
+    const VERSION = '1.9.0'; // Shown under Settings. Keep the same as @version above
     const DATA_KEY = 'orefarerTracker.data';
     const UI_KEY = 'orefarerTracker.ui';
     const SERVICES = { refiners: 'Refine', '3d_printers': 'Print', factories: 'Fabricate' };
@@ -918,6 +918,59 @@
         return places;
     }
 
+    const NEARLY = 0.75; // Share of your mining drones must carry for a deposit to be marked ≈∞
+    
+    /**
+     * How long you can mine a deposit drones cannot quite keep up with. Mining stops when the hold is full, and
+     * does not start again by itself. Fuel or storage running out stops the drones, after which the hold fills.
+     * @returns {{seconds: number, reason: string}} reckoned with your hold, fuel and station as last seen
+     */
+    function miningLimit(entry, drones, { rate, share, station }) {
+        const mining = data.mining;
+        const material = entry.material.replace(/ /g, '_');
+        const slots = mining.slots ?? [];
+        const free =
+            slots
+                .filter((slot) => slot.itemId === material && slot.kind === 'raw')
+                .reduce((sum, slot) => sum + Math.max(0, mining.slotVolume - slot.amount), 0) +
+            Math.max(0, mining.slotCapacity - mining.usedSlots) * mining.slotVolume;
+        const gaining = rate * (1 - share); // m³ per second left in the hold
+        const limits = [{ seconds: free / gaining, reason: 'your hold fills' }];
+        // Once drones stop at a given time, the rest of the hold fills at the full mining rate
+        const afterDrones = (stopped) => stopped + Math.max(0, free - gaining * stopped) / rate;
+
+        const amountOf = (list) => (list ?? []).reduce((sum, item) => sum + item.amount, 0);
+        const stored = data.stations[station.id]?.storage?.filter((item) => item.id === mining.fuelType);
+        const fuel =
+            amountOf(stored) +
+            amountOf(slots.filter((slot) => slot.itemId === mining.fuelType)) +
+            (mining.drones ?? []).reduce((sum, drone) => sum + (drone.fuel ?? 0), 0);
+        const burn = drones
+            .filter((drone) => station.distance <= drone.range)
+            .reduce((sum, drone) => sum + (drone.qty * drone.burn) / drone.seconds, 0);
+        if (burn > 0 && mining.slots) {
+            limits.push({ seconds: afterDrones(fuel / burn), reason: 'drone fuel runs out' });
+        }
+        if (station.room !== undefined) {
+            limits.push({ seconds: afterDrones(station.room / (rate * share)), reason: `${station.name} is full` });
+        }
+        const others = data.mining.asteroidId === entry.asteroidId && data.mining.material === material;
+        const drain = others ? Math.max(entry.drain ?? 0, rate) : (entry.drain ?? 0) + rate;
+        limits.push({ seconds: entry.mass / drain, reason: 'the asteroid runs out' });
+        return limits.sort((a, b) => a.seconds - b.seconds)[0];
+    }
+
+    /** That limit as a sentence, with what it yields */
+    function limitText(entry, drones, option) {
+        const { seconds, reason } = miningLimit(entry, drones, option);
+        const ore = option.rate * seconds;
+        return (
+            `Mining stops after about ${duration(seconds)}, when ${reason}: about ` +
+            `${Math.round(ore).toLocaleString()} m³ ore, ${Math.round(ore * entry.quality).toLocaleString()} m³ refined. ` +
+            'Restart it by hand after that.'
+        );
+    }
+
     /** Stations drones could drop off at: the one set now, then home, then the others, nearest to the deposit first */
     function dropOffChoices(entry) {
         const away = (station) => Math.hypot(entry.x - station.x, entry.y - station.y);
@@ -930,6 +983,7 @@
         return [current, named(data.mining?.home), ...others]
             .filter(Boolean)
             .map((station) => ({
+                id: station.id,
                 name: station.name ?? 'a station',
                 x: station.x,
                 y: station.y,
@@ -942,8 +996,9 @@
     /**
      * How a deposit could be mined nonstop. A laser you own is tried first, at any drop-off station; only if you
      * own none, one you would have to get.
-     * @returns {?{owned: boolean, fitted: boolean, rate: number, station: object, laser: ?object,
-     *     places: ?Set<string>}} null if drones cannot keep up
+     * Failing that, one where drones carry nearly all of it: your hold fills slowly, and mining then stops.
+     * @returns {?{owned: boolean, fitted: boolean, rate: number, share: number, station: object, laser: ?object,
+     *     places: ?Set<string>}} share is how much of what you mine the drones carry. null if it is too little
      */
     function nonstopOption(entry, drones, spares) {
         const material = entry.material.replace(/ /g, '_');
@@ -965,9 +1020,23 @@
             .sort((a, b) => a.tier - b.tier)
             .slice(0, 1)
             .map((laser) => ({ owned: false, fitted: false, laser, rate: LASER_RATE[laser.tier] * talent }));
-        for (const choice of mine.length ? mine : unowned) {
+        const choices = mine.length ? mine : unowned;
+        const made = (choice, station, share) => ({
+            ...choice,
+            station,
+            share,
+            places: spares.get(choice.laser?.id) ?? null,
+        });
+        for (const choice of choices) {
             const station = reach(choice.rate);
-            if (station) return { ...choice, station, places: spares.get(choice.laser?.id) ?? null };
+            if (station) return made(choice, station, 1);
+        }
+        // The nearest station carries the most. A stable sort keeps your current one ahead of others as close
+        const [nearest] = [...stations].sort((a, b) => a.distance - b.distance);
+        if (!nearest) return null;
+        for (const choice of choices) {
+            const share = hauling(drones, nearest.distance) / choice.rate;
+            if (share >= NEARLY) return made(choice, nearest, Math.min(1, share));
         }
         return null;
     }
@@ -1633,8 +1702,8 @@
             element('h4', { textContent: 'Mining' }),
             setting(
                 'hideTimeUntilFull',
-                "Hide the game's time until full while drones keep up",
-                'Only while you are mining something your launched drones can carry off as fast as you dig it. ' +
+                "Hide the game's time until full while drones are carrying",
+                'Only while your launched drones are carrying what you mine, so the tracker has a better figure to show. ' +
                     "The game's figure does not count them."
             ),
             element('h4', { textContent: 'Game dialogs' }),
@@ -2536,6 +2605,7 @@
     function nonstopFigures(entry, drones, option) {
         const id = entry.material.replace(/ /g, '_');
         const { rate, station } = option;
+        const nearly = option.share < 1;
         const perHour = rate * 3600;
         const { distance } = station;
 
@@ -2546,7 +2616,11 @@
         const flying = drones.filter((drone) => distance <= drone.range);
         const burnPerSecond = flying.reduce((sum, drone) => sum + (drone.qty * drone.burn) / drone.seconds, 0);
         // Fuel is only spent on the trips needed to carry what you dig
-        const fuelPerHour = distance > 0 ? (burnPerSecond / hauling(drones, distance)) * perHour : 0;
+        const fuelPerHour = nearly
+            ? burnPerSecond * 3600
+            : distance > 0
+              ? (burnPerSecond / hauling(drones, distance)) * perHour
+              : 0;
 
         const lines = [
             ...changesNeeded(option),
@@ -2563,6 +2637,17 @@
                 `Storage at ${station.name}: room for ${Math.round(station.room).toLocaleString()} m³, ` +
                     (fills < lasts ? `full in ${duration(fills)}, then drones wait` : 'enough for all of it')
             );
+        }
+        if (nearly) {
+            return [
+                ...changesNeeded(option),
+                limitText(entry, drones, option),
+                `Per hour: ${Math.round(perHour).toLocaleString()} m³ ore, of which drones carry ${Math.round(perHour * option.share).toLocaleString()}`,
+                `Drone fuel: ${fuelPerHour.toFixed(2)} m³ per hour`,
+                station.room === undefined
+                    ? `Storage: not checked. Open ${station.name} in the game.`
+                    : `Storage at ${station.name}: room for ${Math.round(station.room).toLocaleString()} m³`,
+            ];
         }
         return lines;
     }
@@ -2680,10 +2765,10 @@
             }
         }
         causes.sort((a, b) => a.stops - b.stops);
-        return { material, causes, notes, station: hauling ? station : null, hauling, nonstop: hauling && haul >= rate && !blocked };
+        return { material, causes, notes, station: hauling ? station : null, hauling, carrying: hauling && !blocked, share: Math.min(1, haul / rate), nonstop: hauling && haul >= rate && !blocked };
     }
 
-    /** Adds to the game's own mining box when drones carry ore off as fast as it is mined */
+    /** Adds to the game's own mining box what it leaves out: drones carrying ore off while you mine */
     function showNonstop(outlook) {
         const box = document.querySelector('aside[aria-label="Mining"] .hud-details');
         // The game reuses this box for travel and more, so take back whatever we did to it before
@@ -2697,7 +2782,7 @@
         if (!box) return;
         const lines = [];
         const details = [];
-        if (outlook?.nonstop && outlook.causes.length) {
+        if (outlook?.carrying && outlook.causes.length) {
             const [first] = outlook.causes; // Soonest first
             const short = /storage full$/.test(first.name)
                 ? 'Storage full'
@@ -2706,7 +2791,11 @@
                   : first.name === 'Cargo hold full'
                     ? 'Hold full'
                     : 'Runs out';
-            lines.push(`∞ ${short} in ~${duration(first.stops)}`);
+            lines.push(
+                outlook.nonstop
+                    ? `∞ ${short} in ~${duration(first.stops)}`
+                    : `With drones: ${short.toLowerCase()} in ~${duration(first.stops)}`
+            );
             details.push(...outlook.causes.map((cause) => `${cause.name} in ~${duration(cause.stops)}: ${cause.detail}`));
         }
         // The game's figure does not count drones. Put back as soon as ours is not there to replace it
@@ -2723,7 +2812,9 @@
             [
                 ...details,
                 '',
-                '∞ = nonstop: your drones carry ore away as fast as you mine it. ~ means about, at the current rates.',
+                outlook?.nonstop
+                    ? '∞ = nonstop: your drones carry ore away as fast as you mine it. ~ means about, at the current rates.'
+                    : `Your drones carry about ${Math.floor((outlook?.share ?? 0) * 100)}% of what you mine. ~ means about, at the current rates.`,
                 "The game's own time until full does not count drones. Estimated by the tracker.",
             ].join('\n'),
             // Its own row. The box ignores the mouse except on buttons, so the tooltip needs it switched back on
@@ -2892,23 +2983,28 @@
         const rank = (entry) => {
             const option = options.get(entry);
             if (!option) return 0;
-            return !option.owned ? 1 : changesNeeded(option).length ? 2 : 3;
+            const ready = !option.owned ? 1 : changesNeeded(option).length ? 2 : 3;
+            return option.share < 1 ? ready : ready + 3;
         };
         let marked = false;
         const depositKey = (entry) => `${entry.x},${entry.y},${entry.material}`;
         const nonstop = (entry, option) => {
             marked = true;
-            const symbol = element('span', { textContent: '∞' });
+            const full = option.share >= 1;
+            const symbol = element('span', { textContent: full ? '∞' : '≈∞' });
             if (!option.owned) symbol.style.opacity = '0.45';
             const name = element('span', { className: 'ready explained' }, [symbol, ` ${words(entry.material)}`]);
             const changes = changesNeeded(option);
             name.title = [
-                option.owned
-                    ? '∞ = you can mine this nonstop with a laser you own.'
-                    : 'Dim ∞ = nonstop mining is possible, but with a laser you do not own.',
+                full
+                    ? option.owned
+                        ? '∞ = you can mine this nonstop with a laser you own.'
+                        : 'Dim ∞ = nonstop mining is possible, but with a laser you do not own.'
+                    : `≈∞ = lasts a long while, but not forever${option.owned ? '' : ' (dim: you do not own the laser)'}. ` +
+                      `Drones carry about ${Math.floor(option.share * 100)}% of what you mine.`,
+                ...(full ? [] : [limitText(entry, drones, option)]),
                 ...(changes.length ? changes : ['You are set up for it now.']),
-                `Your drone plan (Drones tab) can haul ${words(entry.material)} as fast as you mine it, ` +
-                    `${option.station.distance.toFixed(1)} from ${option.station.name}.`,
+                `Your drone plan (Drones tab), ${option.station.distance.toFixed(1)} from ${option.station.name}.`,
                 'Click for output per hour and how long it lasts.',
                 ...(entry.recipe ? [entry.recipe] : []),
             ].join('\n');
@@ -2975,7 +3071,7 @@
             ];
         };
         const headings = [
-            heading('material', 'Material', 'Sorts ∞ (nonstop) deposits to the top: ready now, then needing a change, then dim. Then by name'),
+            heading('material', 'Material', 'Sorts ∞ (nonstop) deposits to the top, then ≈∞, each with those ready now first and dim last. Then by name'),
             heading('mass', 'Mass', 'm³ left in the deposit'),
             heading('quality', 'Quality', 'Share of the ore that refines into material'),
             heading('at', 'At', 'Map coordinates (x, y)'),
@@ -2986,7 +3082,7 @@
         ];
         const content = [table(headings, shown)];
         if (marked) {
-            content.unshift(element('p', { className: 'muted', textContent: '∞ = drones can keep up (dim: you do not own the laser). Hover for what to change, click for figures.' }));
+            content.unshift(element('p', { className: 'muted', textContent: '∞ = drones keep up, ≈∞ = lasts a long while (dim: you do not own the laser). Hover for details, click for figures.' }));
         }
         if (rows.length > shown.length) {
             content.push(element('p', { textContent: `Showing ${shown.length} of ${rows.length}. Search to narrow.` }));
