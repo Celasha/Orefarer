@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Orefarer Tracker
 // @namespace    orefarer-tools
-// @version      1.10.0
+// @version      1.11.0
 // @description  Tracks your production jobs and asteroid deposits, and plans drone hauling. Sends nothing to the game. Optionally presses max in the refine dialog (off by default).
 // @author       Celasha and Claude, thank you to Bromancing_Llama, creator of the Orefarer Tools wiki and calculators
 // @license      CC-BY-NC-SA-4.0
@@ -21,7 +21,7 @@
 (function () {
     'use strict';
 
-    const VERSION = '1.10.0'; // Shown under Settings. Keep the same as @version above
+    const VERSION = '1.11.0'; // Shown under Settings. Keep the same as @version above
     const DATA_KEY = 'orefarerTracker.data';
     const UI_KEY = 'orefarerTracker.ui';
     const SERVICES = { refiners: 'Refine', '3d_printers': 'Print', factories: 'Fabricate' };
@@ -335,6 +335,7 @@
         search: '',
         sort: 'distance',
         sortReverse: false,
+        sorts: null, // Asteroid sorting, first level first: [{ key, reverse }]
         fleet: null, // [{ id, qty }] once you change it
         distance: '',
         stationSearch: '',
@@ -353,6 +354,12 @@
         countReady: true, // Count market goods waiting to be collected as yours
         countListed: true, // Count goods you have listed for sale as yours
         showAlloys: true, // Alloy deposits on the Asteroids tab
+        profitAt: 'sell', // Which price profit is worked out at: asking prices, or the best buy orders
+        profitSort: 'hour',
+        profitReverse: false,
+        profitSearch: '',
+        profitFromStock: false,
+        hiddenNotices: [], // Kinds of station job whose pop-up notice is hidden
         hideTimeUntilFull: false, // Hide the game's own figure while drones keep up
         lastTab: 'production', // Where the cogwheel goes back to
     });
@@ -1317,10 +1324,14 @@
                 for (const { column, place, quantity } of item.places) {
                     const key = `${place}|${item.key}`;
                     if (!at.has(key)) {
-                        at.set(key, { ...item, group: place, total: 0, stored: 0, used: 0, listed: 0, making: 0 });
+                        const empty = { total: 0, stored: 0, used: 0, listed: 0, making: 0, yields: 0 };
+                        at.set(key, { ...item, ...empty, group: place });
                     }
                     at.get(key).total += quantity;
                     at.get(key)[column] += quantity;
+                }
+                for (const { place, quantity, quality } of item.places) {
+                    if (item.kind === 'raw') at.get(`${place}|${item.key}`).yields += quantity * (quality ?? 0);
                 }
             }
             rows = [...at.values()];
@@ -1329,7 +1340,9 @@
         // What could be sold: stored or listed. Not what is fitted or still being made
         const worth = (item, side) => {
             const price = data.prices?.[item.key]?.[side];
-            return price === undefined || price === null ? null : (item.stored + item.listed) * price;
+            if (price === undefined || price === null) return null;
+            // The market prices ore by what it refines into, not by its own volume
+            return (item.kind === 'raw' ? item.yields : item.stored + item.listed) * price;
         };
         const sum = (list, side) => list.reduce((total, item) => total + (worth(item, side) ?? 0), 0);
 
@@ -1375,7 +1388,8 @@
             const total = worth(item, side);
             if (total === null) return none('No price seen for this item. Open the market in the game.');
             const each = data.prices[item.key][side];
-            return element('span', { textContent: credits(total), title: `${each.toLocaleString()} each` });
+            const unit = item.kind === 'raw' ? 'per m³ it refines into' : 'each';
+            return element('span', { textContent: credits(total), title: `${each.toLocaleString()} ${unit}` });
         };
         const number = (cell) => element('td', { className: 'number' }, [cell]);
 
@@ -1577,6 +1591,272 @@
             });
     }
 
+    // ---------------------------------------------------------------- Profit
+
+    const priceOf = (key, side) => data.prices?.[key]?.[side] ?? null;
+
+    /** The refined materials it takes to make something from nothing, and the seconds of every job on the way */
+    function breakdown(id, speeds, count = 1, into = { materials: {}, seconds: 0 }) {
+        const [kind, seconds, inputs] = RECIPES[id];
+        into.seconds += (seconds * count) / speeds[kind];
+        for (const [input, needed] of Object.entries(inputs)) {
+            if (RECIPES[input]) breakdown(input, speeds, needed * count, into);
+            else into.materials[input] = (into.materials[input] ?? 0) + needed * count;
+        }
+        return into;
+    }
+
+    const jobSpeeds = () => {
+        const { multipliers = {} } = data.mining ?? {};
+        return {
+            p: multipliers.printingSpeed ?? 1,
+            f: multipliers.fabricationSpeed ?? 1,
+            s: multipliers.shipyardSpeed ?? 1,
+        };
+    };
+
+    /**
+     * What making one is worth: its price, less what the materials would have fetched at the same kind of price.
+     * Profit is null when a price is missing. Fees are not counted.
+     */
+    function valuation(id) {
+        const side = ui.profitAt;
+        const { materials, seconds } = breakdown(id, jobSpeeds());
+        const missing = [];
+        let cost = 0;
+        const value = (material, needed) => {
+            const price = priceOf(`refined:${material}`, side);
+            if (price !== null) cost += price * needed;
+            // An alloy nobody is trading is worth what goes into it
+            else if (REFINED_FROM[material]) {
+                for (const [input, each] of Object.entries(REFINED_FROM[material])) value(input, each * needed);
+            } else missing.push(words(material));
+        };
+        for (const [material, needed] of Object.entries(materials)) value(material, needed);
+        const revenue = priceOf(`printed:${id}`, side);
+        const profit = revenue === null || missing.length ? null : revenue - cost;
+        return {
+            materials,
+            seconds,
+            revenue,
+            cost: missing.length ? null : cost,
+            missing,
+            profit,
+            hour: profit === null ? null : profit / (seconds / 3600),
+        };
+    }
+
+    const sideName = () => (ui.profitAt === 'sell' ? 'asking price' : 'best buy order');
+    const signed = (value) => `${value > 0 ? '+' : ''}${credits(value)}`;
+
+    /** The sums behind a profit figure, in words */
+    function profitDetails(id, worth) {
+        const lines = Object.entries(worth.materials).map(([material, needed]) => `${amount(needed)} ${words(material)}`);
+        const parts = [`Materials: ${lines.join(', ')}`];
+        if (worth.revenue === null) parts.push(`No ${sideName()} seen for ${words(id)}.`);
+        else parts.push(`Sells for ${credits(worth.revenue)} at the ${sideName()}.`);
+        if (worth.missing.length) parts.push(`No ${sideName()} seen for ${worth.missing.join(', ')}.`);
+        else parts.push(`Materials would fetch ${credits(worth.cost)} at the same kind of price.`);
+        if (worth.profit !== null) {
+            parts.push(`${signed(worth.profit)} credits, ${signed(worth.hour)} per hour of ${duration(worth.seconds)}.`);
+        }
+        parts.push('Before fees' + (HULLS[id] ? ' and the blueprint.' : '.'));
+        return parts.join('\n');
+    }
+
+    function profitContent() {
+        if (!data.prices) {
+            return [element('p', { textContent: 'No prices seen yet. Open a market in the game.' })];
+        }
+        const terms = ui.profitSearch.toLowerCase().split(/\s+/).filter(Boolean);
+        const inStock = (id) => craftPlan([{ id, qty: 1 }]).materials.every((entry) => !entry.short);
+        const rows = Object.keys(RECIPES)
+            .filter((id) => terms.every((term) => words(id).toLowerCase().includes(term)))
+            .map((id) => ({ id, ...valuation(id) }))
+            // Without a price for the item itself there is nothing to say
+            .filter((row) => row.revenue !== null && (!ui.profitFromStock || inStock(row.id)));
+
+        const columns = {
+            name: (a, b) => words(a.id).localeCompare(words(b.id)),
+            cost: (a, b) => (b.cost ?? -1) - (a.cost ?? -1),
+            revenue: (a, b) => b.revenue - a.revenue,
+            profit: (a, b) => (b.profit ?? -Infinity) - (a.profit ?? -Infinity),
+            hour: (a, b) => (b.hour ?? -Infinity) - (a.hour ?? -Infinity),
+        };
+        const sortBy = columns[ui.profitSort] ? ui.profitSort : 'hour';
+        rows.sort((a, b) => columns[sortBy](a, b) || columns.name(a, b));
+        if (ui.profitReverse) rows.reverse();
+
+        const heading = (key, text, explanation) => {
+            const active = key === sortBy;
+            const down = (key !== 'name') !== ui.profitReverse;
+            return [
+                `${text}${active ? (down ? ' ▼' : ' ▲') : ''}`,
+                `${explanation}. Click to sort by this; click again to reverse. ▲ lowest first, ▼ highest first.`,
+                () => setUi({ profitSort: key, profitReverse: active && !ui.profitReverse }),
+            ];
+        };
+        const cell = (value, format = credits) =>
+            element('td', { className: 'number' }, [
+                value === null
+                    ? element('span', { className: 'explained muted', textContent: '–', title: 'A price is missing' })
+                    : element('span', { textContent: format(value), className: value < 0 ? 'loss' : '' }),
+            ]);
+
+        const side = element(
+            'select',
+            { title: 'Which price the item and its materials are valued at' },
+            [
+                ['sell', 'At asking prices'],
+                ['buy', 'At buy orders (sell now)'],
+            ].map(([value, textContent]) => element('option', { value, textContent }))
+        );
+        side.value = ui.profitAt;
+        side.addEventListener('change', () => setUi({ profitAt: side.value }));
+        const stockOnly = element('input', { type: 'checkbox', checked: ui.profitFromStock });
+        stockOnly.addEventListener('change', () => setUi({ profitFromStock: stockOnly.checked }));
+
+        const view = table(
+            [
+                heading('name', 'Item', 'Hover one for the sums'),
+                heading('cost', 'Materials', 'What the materials would fetch if you sold them instead'),
+                heading('revenue', 'Sells for', 'Price of the finished item'),
+                heading('profit', 'Profit', 'Sells for, less materials. Before fees'),
+                heading('hour', 'Per hour', 'Profit for each hour of printing, fabricating and assembly it takes'),
+            ],
+            rows.map((entry) =>
+                element('tr', { className: 'item' }, [
+                    element('td', {}, [
+                        element('span', {
+                            className: 'explained',
+                            textContent: words(entry.id),
+                            title: profitDetails(entry.id, entry),
+                        }),
+                    ]),
+                    cell(entry.cost),
+                    cell(entry.revenue),
+                    cell(entry.profit, signed),
+                    cell(entry.hour, signed),
+                ])
+            )
+        );
+        view.className = 'inventory';
+
+        // Both are priced per m³ of refined material, so the ore's quality makes no difference to which pays more
+        const ores = LASER_ORES.concat('water').flatMap((ore) => {
+            const raw = priceOf(`raw:${ore}`, ui.profitAt);
+            const refined = priceOf(`refined:${ore}`, ui.profitAt);
+            if (raw === null || refined === null) return [];
+            const better = refined > raw ? 'Refine' : refined < raw ? 'Sell raw' : 'Either';
+            return [row([words(ore), raw.toLocaleString(), refined.toLocaleString(), better])];
+        });
+
+        return [
+            element('div', { className: 'build' }, [
+                side,
+                element('label', { title: 'Only items you hold all the materials for' }, [stockOnly, ' From stock only']),
+            ]),
+            element('p', {
+                className: 'muted small',
+                textContent:
+                    `Prices ${duration(serverNow() - data.pricesAt)} old. Before market and station fees. ` +
+                    'Each is the best single order, so selling many would likely fetch less.',
+            }),
+            rows.length ? view : element('p', { textContent: 'Nothing with a price matches.' }),
+            ...(ores.length
+                ? [
+                      element('h4', { textContent: 'Sell ore raw, or refine it first?' }),
+                      table(
+                          [
+                              'Ore',
+                              ['Raw', 'Credits for ore, per m³ it would refine into'],
+                              ['Refined', 'Credits for 1 m³ of refined material'],
+                              ['Better', 'Which fetches more. Refining fees are not counted'],
+                          ],
+                          ores
+                      ),
+                  ]
+                : []),
+        ];
+    }
+
+    // ---- Profit on the recipe tiles of a station's Printing and Fabricating pages
+
+    function showTileProfit() {
+        const tiles = document.querySelectorAll('.station-recipe-result');
+        if (!tiles.length || !data.prices) return;
+        const byName = new Map(Object.keys(RECIPES).map((id) => [words(id).toLowerCase(), id]));
+        for (const tile of tiles) {
+            // Labels read "Output: Name, …", or "Name, Tier 3, …" on fabricating and on recipes above your level.
+            // Cartridges add " · 100% charge" after the name
+            const label = tile.getAttribute('aria-label') ?? '';
+            const name = label.replace(/^Output: /, '').split(/, | · /)[0];
+            const id = byName.get(name.toLowerCase());
+            const worth = id ? valuation(id) : null;
+            const known = worth && worth.profit !== null;
+            note(
+                tile.querySelector('.cargo-slot-details') ?? tile,
+                worth ? (known ? `${signed(worth.profit)} C` : 'no price') : '',
+                worth ? `Tracker estimate.\n${profitDetails(id, worth)}` : '',
+                `font-size:11px;color:${!known ? '#8b95a5' : worth.profit < 0 ? '#e58b8b' : '#86d993'}`
+            );
+            const added = tile.querySelector('[data-orefarer-note]');
+            // The colour can change after the note is made
+            if (added) added.style.color = !known ? '#8b95a5' : worth.profit < 0 ? '#e58b8b' : '#86d993';
+        }
+    }
+
+    const short = (value) =>
+        value >= 1000 ? `${(value / 1000).toFixed(2)}K` : value.toLocaleString(undefined, { maximumFractionDigits: 2 });
+
+    /** Adds "@ price = cost" to each ingredient line of a recipe card: the price of one, times what it takes */
+    function showIngredientCosts(card) {
+        for (const line of card.querySelectorAll('li')) {
+            // The game's own words, without anything we added
+            const words_ = [...line.childNodes]
+                .filter((node) => node.dataset?.orefarerNote === undefined)
+                .map((node) => node.textContent)
+                .join('');
+            // "Iron · 1,050.51/8 m³": what you hold, then what it takes
+            const [, name, needed] = /^(.+?) · [\d,.]+\s*\/\s*([\d,.]+)/.exec(words_) ?? [];
+            if (!name) continue;
+            const matches = (key) => words(key.split(':')[1]).toLowerCase() === name.trim().toLowerCase();
+            const key = ['refined', 'printed']
+                .map((kind) => Object.keys(data.prices).find((entry) => entry.startsWith(`${kind}:`) && matches(entry)))
+                .find(Boolean);
+            const price = key ? priceOf(key, ui.profitAt) : null;
+            const count = Number(needed.replace(/,/g, ''));
+            const text = price === null ? ' @ no price' : ` @ ${price.toLocaleString()} = ${short(price * count)}`;
+            note(line, text, '', 'opacity:.75;white-space:nowrap');
+        }
+    }
+
+    /** Profit on the card that opens over a recipe tile, after the station's fee shown there */
+    function showHoverProfit() {
+        for (const card of document.querySelectorAll('.station-recipe-hover')) {
+            if (data.prices) showIngredientCosts(card);
+            const title = card.querySelector('strong')?.textContent.trim().split(' · ')[0].toLowerCase();
+            const id = Object.keys(RECIPES).find((recipe) => words(recipe).toLowerCase() === title);
+            if (!id || !data.prices) continue;
+            const worth = valuation(id);
+            const feeLine = [...card.querySelectorAll('li')].find((line) => line.textContent.startsWith('Fee'));
+            const fee = parseFloat(
+                (feeLine?.querySelector('[aria-label]')?.getAttribute('aria-label') ?? '0').replace(/,/g, '')
+            );
+            const profit = worth.profit === null ? null : worth.profit - (fee || 0);
+            const lines = [`Tracker, at ${sideName()}s:`];
+            if (worth.revenue === null) lines.push(`No price for ${words(id)}`);
+            else lines.push(`Sells for ${credits(worth.revenue)} C`);
+            if (worth.missing.length) lines.push(`No price for ${worth.missing.join(', ')}`);
+            else lines.push(`Materials worth ${credits(worth.cost)} C`);
+            if (profit !== null) lines.push(`Profit after fee: ${signed(profit)} C`);
+            const colour = profit === null ? '#8b95a5' : profit < 0 ? '#e58b8b' : '#86d993';
+            note(card, lines.join('\n'), '', 'display:block;white-space:pre-line;margin-top:4px');
+            const added = card.querySelector(':scope > [data-orefarer-note]');
+            if (added) added.style.color = colour;
+        }
+    }
+
     // ---------------------------------------------------------------- Panel
 
     const STYLE = `
@@ -1610,6 +1890,7 @@
         th, td { text-align: left; padding: 2px 6px 2px 0; border-bottom: 1px solid #2b313b; }
         /* A narrow panel scrolls tables sideways rather than breaking their lines. Detail rows still wrap */
         th, td { white-space: nowrap; }
+        th { user-select: none; } /* Shift-clicking a heading would otherwise select text */
         td[colspan] { white-space: normal; }
         /* Column headings stay put while their table scrolls. A shadow, as collapsed borders do not move with them */
         th { position: sticky; top: 0; background: #15181d; box-shadow: 0 1px 0 #2b313b; }
@@ -1617,6 +1898,7 @@
         .small { font-size: 11px; }
         .cards { display: flex; gap: 6px; margin: 6px 0; }
         .card { flex: 1; background: #1c2129; border: 1px solid #2b313b; border-radius: 6px; padding: 4px 8px; }
+        .loss { color: #e58b8b; }
         .figure { font-size: 15px; font-weight: bold; }
         .ship { margin: 6px 0; }
         .inventory { font-variant-numeric: tabular-nums; }
@@ -1740,11 +2022,23 @@
                 'Only while your launched drones are carrying what you mine, so the tracker has a better figure to show. ' +
                     "The game's figure does not count them."
             ),
+            element('h4', { textContent: 'Pop-up notices for finished station jobs' }),
+            ...JOB_NOTICES.map(([kind, label]) => {
+                const box = element('input', { type: 'checkbox', checked: !ui.hiddenNotices.includes(kind) });
+                box.addEventListener('change', () => {
+                    const others = ui.hiddenNotices.filter((other) => other !== kind);
+                    setUi({ hiddenNotices: box.checked ? others : [...others, kind] });
+                    filterNotices();
+                });
+                const title = `Untick to hide the game's pop-up when a ${label.toLowerCase()} job finishes. ` +
+                    'It is only hidden on screen, and stays in your notifications.';
+                return element('div', {}, [element('label', { title }, [box, ` ${label}`])]);
+            }),
             element('h4', { textContent: 'Game dialogs' }),
             setting(
                 'autoMax',
-                'Press max in the refine dialog',
-                "Fills in the largest amount when the refine dialog opens, by pressing the dialog's own max button. " +
+                'Max in the refine, print and fabricate dialogs',
+                "Presses the refine dialog's own max button when it opens, and adds a max button to print and fabricate. " +
                     'It never queues or submits. This operates the game, so it goes beyond a read-only script: use it at your own risk.'
             ),
             element('p', { className: 'muted small', textContent: `Orefarer Tracker ${VERSION}` }),
@@ -2744,6 +3038,8 @@
         // How long the hold lasts once nothing, or not enough, is being carried away
         const overflow = hauling && haul < rate ? holdFree / (rate - haul) : null;
 
+        // Drones that keep up only fly when there is a load; ones that cannot keep up fly without a pause
+        const fuelPerHour = hauling ? (haul > rate ? (burn * rate) / haul : burn) * 3600 : 0;
         const causes = [];
         let blocked = false; // Storage full or out of fuel, so enabled drones are not carrying any more
         const asteroid = Object.values(data.asteroids).find((entry) => entry.id && entry.id === mining.asteroidId);
@@ -2799,7 +3095,15 @@
             }
         }
         causes.sort((a, b) => a.stops - b.stops);
-        return { material, causes, notes, station: hauling ? station : null, hauling, carrying: hauling && !blocked, share: Math.min(1, haul / rate), nonstop: hauling && haul >= rate && !blocked };
+        return {
+            material, causes, notes, station: hauling ? station : null, hauling, carrying: hauling && !blocked, share: Math.min(1, haul / rate), nonstop: hauling && haul >= rate && !blocked,
+            fuelPerHour,
+            delivered: Math.min(haul, rate) * 3600, // m³ of ore an hour
+            rate,
+            distance,
+            hold: holdFree + held, // What an emptied hold takes of this ore
+            quality: deposit?.quality ?? null,
+        };
     }
 
     const taskStarts = new Map(); // "task|progress" -> when that progress was first on screen
@@ -2877,6 +3181,53 @@
                 )
             );
         }
+        if (lines.length) {
+            // What the drones cost to run, against what they bring in
+            const { fuelPerHour, delivered, quality, material } = outlook;
+            const fuel = data.mining.fuelType;
+            const price = data.prices?.[`refined:${fuel}`]?.sell ?? null;
+            const cost = price === null ? '' : `, about ${credits(fuelPerHour * price)} C/h`;
+            lines.push(`Drone fuel: ${fuelPerHour.toFixed(1)} m³/h${cost}`);
+            details.push(
+                '',
+                price === null
+                    ? `No asking price seen for ${words(fuel)}. Open the market in the game.`
+                    : `${words(fuel)} at ${price.toLocaleString()} C per m³, the asking price ${duration(serverNow() - data.pricesAt)} ago.`
+            );
+            // Ore sells by what it refines into, so both are counted that way
+            const refined = delivered * (quality ?? 0);
+            const value = data.prices?.[`refined:${material}`]?.sell ?? null;
+            if (refined > 0) {
+                const worth = value === null ? '' : `, about ${credits(refined * value)} C at the asking price`;
+                details.push(`Drones deliver ore for ${refined.toFixed(1)} m³ of ${words(material)} an hour${worth}.`);
+            }
+        }
+        const { rate, distance, hold, quality, material, fuelPerHour } = outlook ?? {};
+        const flight = data.mining?.flightSeconds;
+        if (lines.length && distance > 0 && hold > 0 && flight > 0) {
+            // By hand: fill the hold, fly there and back, and fill it again. Mining stops while you fly
+            const cycle = hold / rate + 2 * distance * flight;
+            const stops = outlook.causes[0].stops;
+            const extra = rate * stops - hold; // Beyond the one holdful you get by walking away
+            details.push(
+                '',
+                `By hand instead: about ${Math.round((hold / cycle) * 3600).toLocaleString()} m³/h, ` +
+                    `with a round trip every ${duration(cycle)}.`
+            );
+            if (extra > 0) {
+                const fuelUsed = (fuelPerHour * stops) / 3600;
+                const value = data.prices?.[`refined:${material}`]?.sell ?? null;
+                const cost = data.prices?.[`refined:${data.mining.fuelType}`]?.sell ?? null;
+                const gain =
+                    value !== null && quality > 0
+                        ? `${credits(extra * quality * value)} C`
+                        : `${Math.round(extra).toLocaleString()} m³ of ore`;
+                const spent = cost !== null ? `${credits(fuelUsed * cost)} C of fuel` : `${fuelUsed.toFixed(1)} m³ of fuel`;
+                details.push(
+                    `Before mining stops, drones bring about ${gain} more than one holdful left unattended, for ${spent}.`
+                );
+            }
+        }
         // The game's figure does not count drones. Put back as soon as ours is not there to replace it
         const full = [...box.querySelectorAll(':scope > span:not([data-orefarer-note])')].find((span) =>
             span.textContent.startsWith('Time until full')
@@ -2897,7 +3248,7 @@
                 "The game's own time until full does not count drones. Estimated by the tracker.",
             ].join('\n'),
             // Its own row. The box ignores the mouse except on buttons, so the tooltip needs it switched back on
-            'flex-basis:100%;white-space:nowrap;pointer-events:auto;cursor:help'
+            'flex-basis:100%;white-space:pre;pointer-events:auto;cursor:help'
         );
     }
 
@@ -2980,6 +3331,15 @@
         return { box, center: camera.center, offset: camera.dragOffset, size, scale };
     }
 
+    /** Whether any of the tile has something of the game's, or our panel, over it. The outline would draw over that */
+    function covered(x, y, side) {
+        const reach = side / 2 - 6;
+        return [[0, 0], [-1, -1], [1, -1], [-1, 1], [1, 1]].some(([dx, dy]) => {
+            const top = page.document.elementFromPoint(x + dx * reach, y + dy * reach);
+            return Boolean(top) && !top.closest('.map-viewport');
+        });
+    }
+
     /** Outlines the target tile, or says which way to move the map to reach it */
     function showTarget() {
         if (!view) return;
@@ -2994,8 +3354,8 @@
             const x = box.left + box.width / 2 + (offset.x + (target.x - center.x) * size) * scale;
             const y = box.top + box.height / 2 + (offset.y - (target.y - center.y) * size) * scale;
             if (x > box.left && x < box.right && y > box.top && y < box.bottom) {
-                where = 'outlined on the map';
-                view.outline.hidden = false;
+                view.outline.hidden = covered(x, y, side);
+                where = view.outline.hidden ? 'behind an open window' : 'outlined on the map';
                 Object.assign(view.outline.style, {
                     left: `${x - side / 2}px`,
                     top: `${y - side / 2}px`,
@@ -3105,7 +3465,7 @@
         const columns = {
             material: {
                 arrow: '▲',
-                order: (a, b) => rank(b) - rank(a) || a.material.localeCompare(b.material) || nearest(a, b),
+                order: (a, b) => rank(b) - rank(a) || a.material.localeCompare(b.material),
             },
             mass: { arrow: '▼', order: (a, b) => b.mass - a.mass },
             quality: { arrow: '▼', order: (a, b) => b.quality - a.quality },
@@ -3115,9 +3475,23 @@
             yield: { arrow: '▼', order: (a, b) => refined(b) - refined(a) },
             seen: { arrow: '▲', order: (a, b) => b.seenAt - a.seenAt },
         };
-        const sortBy = columns[ui.sort] ? ui.sort : 'distance';
-        rows.sort(columns[sortBy].order);
-        if (ui.sortReverse) rows.reverse();
+        // Each level only settles what the levels before it leave level. Earlier versions saved just one
+        const saved = (ui.sorts ?? [{ key: ui.sort, reverse: ui.sortReverse }]).filter((sort) => columns[sort.key]);
+        const sorts = saved.length ? saved : [{ key: 'distance', reverse: false }];
+        rows.sort((a, b) => {
+            for (const { key, reverse } of sorts) {
+                const difference = columns[key].order(a, b);
+                if (difference) return reverse ? -difference : difference;
+            }
+            return nearest(a, b);
+        });
+        // A click sorts by that column alone. With Shift it becomes the next level, or turns that level around
+        const sortBy = (key, adding) => {
+            const at = sorts.findIndex((sort) => sort.key === key);
+            const flipped = { key, reverse: !sorts[at]?.reverse };
+            if (!adding) return at === 0 && sorts.length === 1 ? [flipped] : [{ key, reverse: false }];
+            return at < 0 ? [...sorts, { key, reverse: false }] : sorts.map((sort, i) => (i === at ? flipped : sort));
+        };
 
         const shown = rows.slice(0, MAX_ROWS).flatMap((entry) => {
             const option = options.get(entry);
@@ -3140,13 +3514,18 @@
             return [main, element('tr', {}, [element('td', { colSpan: 8, className: 'muted' }, figures)])];
         });
         const heading = (key, text, explanation) => {
-            const active = key === sortBy;
-            const flipped = { '▲': '▼', '▼': '▲' }[columns[key].arrow];
-            const arrow = active ? ` ${ui.sortReverse ? flipped : columns[key].arrow}` : '';
+            const level = sorts.findIndex((sort) => sort.key === key);
+            let arrow = '';
+            if (level >= 0) {
+                const flipped = { '▲': '▼', '▼': '▲' }[columns[key].arrow];
+                const number = sorts.length > 1 ? level + 1 : '';
+                arrow = ` ${sorts[level].reverse ? flipped : columns[key].arrow}${number}`;
+            }
             return [
                 `${text}${arrow}`,
-                `${explanation}. Click to sort by this; click again to reverse. ▲ lowest first, ▼ highest first.`,
-                () => setUi({ sort: key, sortReverse: active && !ui.sortReverse }),
+                `${explanation}. Click to sort by this; click again to reverse. Shift-click to add it as the next ` +
+                    'level. ▲ lowest first, ▼ highest first; a number is the order the levels apply in.',
+                (event) => setUi({ sorts: sortBy(key, event.shiftKey) }),
             ];
         };
         const headings = [
@@ -3178,12 +3557,13 @@
         view.filters.hidden = ui.collapsed || ui.tab !== 'asteroids';
         view.stationFilters.hidden = ui.collapsed || ui.tab !== 'stations';
         view.inventoryFilters.hidden = ui.collapsed || ui.tab !== 'inventory';
+        view.profitFilters.hidden = ui.collapsed || ui.tab !== 'profit';
         view.panel.className = ui.collapsed ? 'panel collapsed' : 'panel'; // Collapsed, it fits its contents
         view.main.hidden = ui.collapsed;
         view.grip.hidden = ui.collapsed;
         applySize();
         view.body.hidden = ui.collapsed;
-        const content = { production: productionContent, asteroids: asteroidContent, stations: stationContent, drones: droneContent, craft: craftContent, skills: skillsContent, log: logContent, settings: settingsContent, inventory: inventoryContent, ships: shipsContent };
+        const content = { production: productionContent, asteroids: asteroidContent, stations: stationContent, drones: droneContent, craft: craftContent, skills: skillsContent, log: logContent, settings: settingsContent, inventory: inventoryContent, ships: shipsContent, profit: profitContent };
         view.body.replaceChildren(...(content[ui.tab] ?? productionContent)());
         const { host } = view;
         if (!host.shadowRoot?.activeElement) host.removeAttribute('role');
@@ -3212,6 +3592,7 @@
                 data.mining?.flying,
                 Object.values(data.stations).map((station) => station.name),
             ],
+            profit: [data.prices, Object.values(data.stations).map((station) => station.storage)],
             skills: [
                 data.skills,
                 data.flights?.length,
@@ -3337,6 +3718,87 @@
         if (!button || button.disabled) return;
         maxedInputs.add(input); // Once per dialog, so you can still clear or change the amount
         button.click();
+    }
+
+    // ---- Which finished station jobs pop up a notice. Hides it on screen only: nothing is dismissed or sent
+
+    // [key, label, how the game's notice begins]. Tuning has a title of its own instead
+    const JOB_NOTICES = [
+        ['refine', 'Refining', 'Refining complete:'],
+        ['print', 'Printing', 'Printing complete:'],
+        ['fabricate', 'Fabrication', 'Fabrication complete:'],
+        ['tuning', 'Tuning', null],
+        ['shipyard', 'Shipyard', 'Ship construction complete:'],
+    ];
+
+    function filterNotices() {
+        for (const notice of document.querySelectorAll('.level-notice')) {
+            const title = notice.querySelector('.level-notice-copy > span')?.textContent;
+            const message = notice.querySelector('.level-notice-copy > strong')?.textContent ?? '';
+            // A notice of a kind we do not recognise is always shown
+            const kind = JOB_NOTICES.find(([, , start]) =>
+                start ? title === 'Station Job Complete' && message.startsWith(start) : title === 'Tuning complete'
+            )?.[0];
+            const display = kind && ui.hiddenNotices.includes(kind) ? 'none' : '';
+            if (notice.style.display !== display) notice.style.display = display;
+        }
+    }
+
+    // ---- A max button on the print and fabricate dialogs. It only fills the quantity box, when you press it
+
+    const figure = (text) => Number(String(text).replace(/,/g, ''));
+
+    /** The most that the stored ingredients, and your credits for the fee, allow. null if the dialog does not say */
+    function mostMakeable(form, quantity) {
+        if (!(quantity >= 1)) return null;
+        // Each ingredient is labelled "Silver: Stored 97.14 m³, Cost 95 m³. Ready", the cost being for this quantity
+        const limits = [...form.querySelectorAll('.station-recipe-resource-grid [aria-label]')].flatMap((slot) => {
+            const found = /Stored ([\d,.]+).*?Cost ([\d,.]+)/.exec(slot.getAttribute('aria-label'));
+            const each = found ? figure(found[2]) / quantity : 0;
+            return each > 0 ? [figure(found[1]) / each] : [];
+        });
+        if (!limits.length) return null;
+        const fee = [...form.querySelectorAll('.data-row')]
+            .find((line) => line.textContent.startsWith('TOTAL STATION FEE'))
+            ?.querySelector('[aria-label$="credits"]');
+        const eachFee = fee ? parseFloat(fee.getAttribute('aria-label').replace(/,/g, '')) / quantity : 0;
+        if (eachFee > 0 && Number.isFinite(data.mining?.credits)) limits.push(data.mining.credits / eachFee);
+        return Math.floor(Math.min(...limits) + 1e-9);
+    }
+
+    /** Types into one of the game's own boxes, in the way its interface notices */
+    function typeInto(input, value) {
+        const { set } = Object.getOwnPropertyDescriptor(page.HTMLInputElement.prototype, 'value');
+        set.call(input, String(value));
+        input.dispatchEvent(new page.Event('input', { bubbles: true }));
+    }
+
+    function showMaxButton() {
+        for (const box of document.querySelectorAll('.station-print-quantity')) {
+            const existing = box.querySelector('[data-orefarer-max]');
+            if (!ui.autoMax) {
+                existing?.remove();
+                continue;
+            }
+            const input = box.querySelector('input[data-production-amount]');
+            if (existing || !input) continue;
+            const press = element('button', {
+                type: 'button',
+                className: 'secondary',
+                textContent: 'max',
+                title:
+                    'Added by the tracker. Fills in the most your stored ingredients and credits allow. ' +
+                    'It does not queue anything.',
+            });
+            press.setAttribute('data-orefarer-max', '');
+            press.addEventListener('click', () => {
+                const most = mostMakeable(box.closest('.station-form'), figure(input.value));
+                // With nothing to work from, or not enough for one, the box is left as it is
+                if (most >= 1) typeInto(input, most);
+                else press.title = most === 0 ? 'Not enough for one.' : 'Enter a quantity of at least 1 first.';
+            });
+            box.append(press);
+        }
     }
 
     // ---------------------------------------------------------------- Time to fill, on the ship's cargo tiles
@@ -3483,6 +3945,14 @@
         window.addEventListener('keydown', saveSnapshot, true);
         watchTileClicks();
         new MutationObserver(pressMaxOnRefine).observe(document.body, { childList: true, subtree: true });
+        new MutationObserver(showMaxButton).observe(document.body, { childList: true, subtree: true });
+        new MutationObserver(filterNotices).observe(document.body, { childList: true, subtree: true });
+        // As soon as a card opens, or changes to another recipe
+        new MutationObserver(showHoverProfit).observe(document.body, {
+            childList: true,
+            subtree: true,
+            characterData: true,
+        });
         const button = (textContent, onClick) => {
             const node = element('button', { type: 'button', textContent });
             node.addEventListener('click', onClick);
@@ -3495,6 +3965,7 @@
         const droneTab = button('Drones', () => setUi({ tab: 'drones', collapsed: false }));
         const shipTab = button('Ships', () => setUi({ tab: 'ships', collapsed: false }));
         const logTab = button('Craft log', () => setUi({ tab: 'log', collapsed: false }));
+        const profitTab = button('Profit', () => setUi({ tab: 'profit', collapsed: false }));
         const inventoryTab = button('Inventory', () => setUi({ tab: 'inventory', collapsed: false }));
         const skillTab = button('Skills', () => setUi({ tab: 'skills', collapsed: false }));
         // A second press goes back to the tab you were on
@@ -3558,6 +4029,9 @@
         invGroup.value = ui.invGroup;
         invGroup.addEventListener('change', () => setUi({ invGroup: invGroup.value }));
         const inventoryFilters = element('div', { className: 'filters' }, [invSearch, invGroup]);
+        const profitSearch = element('input', { type: 'search', placeholder: 'Item', value: ui.profitSearch });
+        profitSearch.addEventListener('input', () => setUi({ profitSearch: profitSearch.value }));
+        const profitFilters = element('div', { className: 'filters' }, [profitSearch]);
 
         // A shadow root keeps the game's styles and ours apart
         const host = element('div');
@@ -3569,10 +4043,11 @@
             craftTab,
             logTab,
             inventoryTab,
+            profitTab,
             shipTab,
             skillTab,
         ]);
-        const column = element('div', { className: 'content' }, [filters, stationFilters, inventoryFilters, body]);
+        const column = element('div', { className: 'content' }, [filters, stationFilters, inventoryFilters, profitFilters, body]);
         const main = element('div', { className: 'main' }, [nav, column]);
         const grip = element('div', {
             className: 'grip',
@@ -3594,7 +4069,7 @@
         }
         document.body.appendChild(host);
 
-        view = { tabs: { production: productionTab, asteroids: asteroidTab, stations: stationTab, drones: droneTab, craft: craftTab, skills: skillTab, settings: settingsTab, inventory: inventoryTab, ships: shipTab, log: logTab }, panel, grip, toggle, main, filters, stationFilters, inventoryFilters, body, targetBar, targetText, outline, miningBar, host };
+        view = { tabs: { production: productionTab, asteroids: asteroidTab, stations: stationTab, drones: droneTab, craft: craftTab, skills: skillTab, settings: settingsTab, inventory: inventoryTab, ships: shipTab, log: logTab, profit: profitTab }, panel, grip, toggle, main, filters, stationFilters, inventoryFilters, profitFilters, body, targetBar, targetText, outline, miningBar, host };
         place(panel);
         makeMovable(panel, bar);
         makeResizable(panel, body, grip);
@@ -3604,6 +4079,9 @@
             timers.forEach((refresh) => refresh());
             showFillTimes();
             showTaskTimes();
+            showTileProfit();
+            showMaxButton();
+            filterNotices();
             showMining();
             closeSettledFlight();
             renderIfChanged();
