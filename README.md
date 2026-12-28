@@ -9,7 +9,8 @@ production and what your asteroids hold, and helps plan mining, hauling and craf
   Alloy deposits are listed too, with their quality, without needing the alloy laser.
 - **Stations:** services and storage.
 - **Drones:** how far out drones can haul nonstop.
-- **Craft:** materials, parts and total build time for an item. ⚙ Settings chooses whether market goods ready to
+- **Craft:** materials, parts and total build time for an item you search for.
+- **Craft log:** the same for everything you have added, counting your stock once. ⚙ Settings chooses whether market goods ready to
   collect or listed for sale count as yours.
 - **Inventory:** everything it has seen that is yours, where it is, and what it would sell for.
 - **Ships:** the ships you own, where they are and what is fitted. The Craft tab can plan building one.

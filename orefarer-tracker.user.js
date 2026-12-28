@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Orefarer Tracker
 // @namespace    orefarer-tools
-// @version      1.6.1
+// @version      1.7.0
 // @description  Tracks your production jobs and asteroid deposits, and plans drone hauling. Sends nothing to the game. Optionally presses max in the refine dialog (off by default).
 // @author       Celasha and Claude, thank you to Bromancing_Llama, creator of the Orefarer Tools wiki and calculators
 // @license      CC-BY-NC-SA-4.0
@@ -344,6 +344,7 @@
         stationSort: 'distance',
         craftItem: '',
         craftQty: 1,
+        craftList: null, // Your craft log: [{ id, qty }]
         skillTarget: null, // Captain level you are aiming for
         skillLoop: '-1,-1', // Which way the flying loop goes from home
         autoMax: false, // Press max in the refine dialog. Off unless you turn it on
@@ -1408,6 +1409,12 @@
         .filters input { flex: 1; min-width: 0; }
         /* Tabs run down the side, so adding one never pushes anything onto another line */
         .panel.collapsed { width: max-content; }
+        .build { display: flex; gap: 4px; align-items: flex-start; margin: 6px 0; }
+        .picker { flex: 1; min-width: 0; }
+        .picker input { width: 100%; box-sizing: border-box; }
+        .options { max-height: 220px; overflow: auto; border: 1px solid #4a5260; border-radius: 4px; padding: 2px 6px; }
+        .option { cursor: pointer; padding: 1px 4px; border-radius: 3px; }
+        .option:hover, .option.on { background: #3b5b88; }
         .grip { position: absolute; right: 1px; bottom: 0; font-size: 10px; line-height: 12px; color: #6b7585;
             cursor: nwse-resize; user-select: none; touch-action: none; }
         .collapsed .title { margin-right: 24px; }
@@ -1766,11 +1773,17 @@
      * Break an item down into the jobs to run and the refined materials to find, using up what you hold.
      * The item asked for is always built; only its parts are taken from stock.
      */
-    function craftPlan(item, quantity, fromScratch = false) {
+    /**
+     * One plan for everything on the build list, so stock is only counted once.
+     * Each need is kept as { listed item: amount }, which says what it is for.
+     */
+    function craftPlan(list, fromScratch = false) {
         const { where, places, skipped, ...owned } = stock();
         // From scratch is the same plan with nothing in hand and nothing in production
         const held = fromScratch ? { printed: {}, refined: {}, ore: {} } : owned.held;
         const made = fromScratch ? { printed: {}, refined: {}, jobs: {} } : producing();
+        const asked = {};
+        for (const { id, qty } of list) asked[id] = (asked[id] ?? 0) + qty;
         // Order parts so each is handled after everything that uses it
         const order = [];
         const visited = new Set();
@@ -1780,23 +1793,34 @@
             Object.keys(RECIPES[id][2]).forEach(visit);
             order.unshift(id);
         };
-        visit(item);
+        Object.keys(asked).forEach(visit);
 
-        const wanted = { [item]: quantity };
+        const total = (shares) => Object.values(shares ?? {}).reduce((sum, value) => sum + value, 0);
+        const addShares = (into, key, shares, factor) => {
+            const target = (into[key] ??= {});
+            for (const [item, value] of Object.entries(shares)) target[item] = (target[item] ?? 0) + value * factor;
+        };
+        const wanted = {}; // Parts needed by other things on the list
         const materials = {};
         const jobs = [];
         for (const id of order) {
             const [kind, seconds, inputs] = RECIPES[id];
-            const needed = Math.ceil((wanted[id] ?? 0) - 1e-9);
+            const direct = asked[id] ?? 0; // Asked for, so always built
+            const asPart = Math.ceil(total(wanted[id]) - 1e-9);
+            const needed = direct + asPart;
+            if (!needed) continue;
             const have = held.printed[id] ?? 0;
             const coming = made.printed[id] ?? 0;
-            const used = id === item ? 0 : Math.min(needed, Math.floor(have + coming));
+            const used = Math.min(asPart, Math.floor(have + coming));
             const make = needed - used;
             const fromJobs = Math.max(0, used - Math.floor(have)); // Parts this build is waiting on
-            if (needed) jobs.push({ id, kind, needed, have, coming, fromJobs, make, seconds: seconds * make });
+            jobs.push({ id, kind, needed, have, coming, fromJobs, make, seconds: seconds * make });
+            // What is being made is for: the items asked for, and the share of the parts not already on hand
+            const making = {};
+            if (direct) making[id] = direct;
+            if (asPart) addShares({ making }, 'making', wanted[id], (asPart - used) / total(wanted[id]));
             for (const [input, amount] of Object.entries(inputs)) {
-                const into = RECIPES[input] ? wanted : materials;
-                into[input] = (into[input] ?? 0) + amount * make;
+                addShares(RECIPES[input] ? wanted : materials, input, making, amount);
             }
         }
 
@@ -1804,7 +1828,7 @@
         const rows = [];
         const names = [...Object.keys(REFINED_FROM), ...Object.keys(materials).filter((id) => !REFINED_FROM[id])];
         for (const id of new Set(names)) {
-            const needed = materials[id] ?? 0;
+            const needed = total(materials[id]);
             if (needed <= 0) continue;
             const refined = held.refined[id] ?? 0;
             const ore = held.ore[id] ?? 0;
@@ -1812,10 +1836,10 @@
             const short = Math.max(0, needed - refined - ore - coming);
             if (short > 0.005 && REFINED_FROM[id]) {
                 for (const [input, amount] of Object.entries(REFINED_FROM[id])) {
-                    materials[input] = (materials[input] ?? 0) + amount * short;
+                    addShares(materials, input, materials[id], (amount * short) / needed);
                 }
             }
-            rows.push({ id, needed, refined, ore, coming, short: short > 0.005 ? short : 0 });
+            rows.push({ id, needed, uses: materials[id], refined, ore, coming, short: short > 0.005 ? short : 0 });
         }
         // Parts are listed in the order to make them
         return { jobs: jobs.reverse(), materials: rows, places, where, made, skipped };
@@ -1852,8 +1876,13 @@
             : null;
     }
 
-    /** Counts down to having mined enough of what you are mining now, or null if that is not what this is */
-    function miningNow(material, short) {
+    const countdowns = new Map(); // What a countdown was started from -> { start, atStart }
+
+    /**
+     * How much more ore of what you are mining now has to be dug to cover a shortfall, or null if you are not
+     * mining that. The returned left() counts down at the laser's rate.
+     */
+    function oreStillToMine(material, short) {
         const mining = data.mining;
         if (!mining || mining.material !== material || mining.paused || mining.lasersMining > 1) return null;
         const asteroid = Object.values(data.asteroids).find((entry) => entry.id && entry.id === mining.asteroidId);
@@ -1872,22 +1901,56 @@
         const inHold = (mining.slots ?? [])
             .filter((slot) => slot.itemId === material && slot.kind === 'raw')
             .reduce((sum, slot) => sum + slot.amount, 0);
-        const ore = () => {
-            const unseen = since === null ? 0 : Math.max(0, rate * (serverNow() - since) - inHold);
-            return Math.max(0, short / quality - unseen);
-        };
+
+        // Started again only when the figures change, so that redrawing does not reset the count
+        const key = `${material}|${mining.asteroidId}|${short.toFixed(3)}|${station?.storageAt}`;
+        if (!countdowns.has(key)) {
+            const start = serverNow();
+            const unseen = since === null ? 0 : Math.max(0, rate * (start - since) - inHold);
+            countdowns.set(key, { start, atStart: Math.max(0, short / quality - unseen) });
+        }
+        const { start, atStart } = countdowns.get(key);
+        return { left: () => Math.max(0, atStart - rate * (serverNow() - start)), rate, quality };
+    }
+
+    const MINED_ENOUGH =
+        '~ means about. Until you have mined enough ore to refine into what you are short. ' +
+        'The last of it may still be on its way by drone, and it needs refining.';
+
+    /** The Craft tabs' line for the material being mined now */
+    function miningNow(material, short) {
+        const ore = oreStillToMine(material, short);
+        if (!ore) return null;
         const node = timed('div', (line) => {
-            const left = ore();
+            const left = ore.left();
             line.textContent =
                 left > 0
-                    ? `Mining now: enough in ~${duration(left / rate)} (${Math.ceil(left).toLocaleString()} m³ more ore at ${(quality * 100).toFixed(1)}%)`
+                    ? `Mining now: enough in ~${duration(left / ore.rate)} (${Math.ceil(left).toLocaleString()} m³ more ore at ${(ore.quality * 100).toFixed(1)}%)`
                     : 'Mining now: enough mined';
             line.className = 'ready explained';
         });
-        node.title =
-            '~ means about. Until you have mined enough ore to refine into what you are short. ' +
-            'The last of it may still be on its way by drone, and it needs refining.';
+        node.title = MINED_ENOUGH;
         return node;
+    }
+
+    /** How long to stay where you are for the craft log, or null if it does not need what you are mining */
+    function logCountdown() {
+        const material = data.mining?.material;
+        const list = craftLog();
+        if (!material || !list.length) return null;
+        const needed = craftPlan(list).materials.find((entry) => entry.id === material);
+        if (!needed) return null;
+        const ore = needed.short ? oreStillToMine(material, needed.short) : null;
+        if (needed.short && !ore) return null;
+        const left = ore?.left() ?? 0;
+        return element('div', {
+            className: left > 0 ? 'title' : 'title ready',
+            textContent:
+                left > 0
+                    ? `Craft log: enough ${words(material)} in ~${duration(left / ore.rate)}`
+                    : `Craft log: you have enough ${words(material)}`,
+            title: MINED_ENOUGH,
+        });
     }
 
     /** Where to mine a material, from the asteroids seen so far */
@@ -1926,33 +1989,132 @@
         return current ? [current, ...places] : places;
     }
 
-    function craftContent() {
-        const group = (kind, label) =>
-            element(
-                'optgroup',
-                { label },
-                Object.keys(RECIPES)
-                    .filter((id) => RECIPES[id][0] === kind)
-                    .map((id) => element('option', { value: id, textContent: words(id) }))
-                    .sort((a, b) => a.textContent.localeCompare(b.textContent))
-            );
-        const select = element('select', {}, [
-            element('option', { value: '', textContent: 'Choose what to build' }),
-            group('p', 'Printed'),
-            group('f', 'Fabricated'),
-            group('s', 'Ships'),
-        ]);
-        select.value = RECIPES[ui.craftItem] ? ui.craftItem : '';
-        select.addEventListener('change', () => setUi({ craftItem: select.value }));
-        const quantity = element('input', { type: 'number', min: '1', step: '1', value: ui.craftQty });
-        quantity.style.width = '5em';
-        quantity.addEventListener('change', () =>
-            setUi({ craftQty: Math.max(1, Math.floor(Number(quantity.value) || 1)) })
-        );
-        const content = [element('p', {}, [select, ' × ', quantity])];
-        if (!RECIPES[ui.craftItem]) return content;
+    // ---- A list you can type into, for choosing what to build
 
-        const plan = craftPlan(ui.craftItem, ui.craftQty);
+    const GROUPS = [
+        ['p', 'Printed'],
+        ['f', 'Fabricated'],
+        ['s', 'Ships'],
+    ];
+
+    /** A text box that lists the recipes matching what you type. Enter takes the highlighted one */
+    function picker(current, choose) {
+        const chosen = RECIPES[current] ? words(current) : '';
+        const input = element('input', { type: 'search', placeholder: 'Type to find what to build', value: chosen });
+        input.setAttribute('data-picker', '');
+        input.setAttribute('autocomplete', 'off');
+        const list = element('div', { className: 'options', hidden: true });
+        let matches = [];
+        let at = 0;
+
+        const show = (query) => {
+            const terms = query.toLowerCase().split(/\s+/).filter(Boolean);
+            matches = [];
+            const nodes = GROUPS.flatMap(([kind, label]) => {
+                const found = Object.keys(RECIPES)
+                    .filter((id) => RECIPES[id][0] === kind)
+                    .filter((id) => terms.every((term) => `${words(id)} ${label}`.toLowerCase().includes(term)))
+                    .sort((a, b) => words(a).localeCompare(words(b)));
+                if (!found.length) return [];
+                const options = found.map((id) => {
+                    const option = element('div', { className: 'option', textContent: words(id) });
+                    // Before the box loses focus and closes the list
+                    option.addEventListener('mousedown', (event) => {
+                        event.preventDefault();
+                        choose(id);
+                    });
+                    matches.push({ id, option });
+                    return option;
+                });
+                return [element('div', { className: 'muted small', textContent: label }), ...options];
+            });
+            list.replaceChildren(...(nodes.length ? nodes : [element('div', { textContent: 'Nothing matches.' })]));
+            list.hidden = false;
+            // Enter should take a name that starts with what you typed: "wayf" is the Wayfarer, not a Wayfarer Bay
+            const typed = query.trim().toLowerCase();
+            highlight(Math.max(0, matches.findIndex(({ id }) => typed && words(id).toLowerCase().startsWith(typed))));
+        };
+        const highlight = (index) => {
+            if (!matches.length) return;
+            at = (index + matches.length) % matches.length;
+            matches.forEach(({ option }, i) => (option.className = i === at ? 'option on' : 'option'));
+            matches[at].option.scrollIntoView?.({ block: 'nearest' });
+        };
+
+        input.addEventListener('focus', () => {
+            input.select?.();
+            show('');
+        });
+        input.addEventListener('input', () => show(input.value));
+        input.addEventListener('keydown', (event) => {
+            if (event.key === 'ArrowDown' || event.key === 'ArrowUp') highlight(at + (event.key === 'ArrowDown' ? 1 : -1));
+            else if (event.key === 'Enter' && matches[at]) choose(matches[at].id);
+            else if (event.key === 'Escape') input.blur();
+            else return;
+            event.preventDefault();
+        });
+        input.addEventListener('blur', () => {
+            list.hidden = true;
+            input.value = chosen;
+        });
+        return element('div', { className: 'picker' }, [input, list]);
+    }
+
+    const quantityInput = (value, onChange) => {
+        const input = element('input', { type: 'number', min: '1', step: '1', value });
+        input.style.width = '5em';
+        input.addEventListener('change', () => onChange(Math.max(1, Math.floor(Number(input.value) || 1))));
+        return input;
+    };
+
+    const craftLog = () => (ui.craftList ?? []).filter((entry) => RECIPES[entry.id]);
+
+    /** One item, to look at before deciding to build it */
+    function craftContent() {
+        const item = ui.craftItem;
+        const choose = picker(item, (id) => setUi({ craftItem: id }));
+        const quantity = quantityInput(ui.craftQty, (craftQty) => setUi({ craftQty }));
+        if (!RECIPES[item]) return [element('div', { className: 'build' }, [choose, quantity])];
+
+        const logged = craftLog().find((entry) => entry.id === item)?.qty ?? 0;
+        const add = element('button', {
+            type: 'button',
+            textContent: 'Add to craft log',
+            title: 'The Craft log tab adds up everything you want to build',
+        });
+        add.addEventListener('click', () => {
+            const rest = craftLog().filter((entry) => entry.id !== item);
+            setUi({ craftList: [...rest, { id: item, qty: logged + ui.craftQty }] });
+        });
+        return [
+            element('div', { className: 'build' }, [choose, ' × ', quantity, ' ', add]),
+            ...(logged ? [element('div', { className: 'ready', textContent: `In your craft log: × ${logged}` })] : []),
+            ...planContent([{ id: item, qty: ui.craftQty }]),
+        ];
+    }
+
+    /** Everything you have said you want to build, planned together */
+    function logContent() {
+        const list = craftLog();
+        if (!list.length) {
+            return [element('p', { textContent: 'Nothing yet. Choose an item on the Craft tab and add it.' })];
+        }
+        const entries = list.map((entry, index) => {
+            const quantity = quantityInput(entry.qty, (qty) =>
+                setUi({ craftList: list.map((other, at) => (at === index ? { ...other, qty } : other)) })
+            );
+            const remove = element('button', { type: 'button', textContent: '✕', title: 'Take off the craft log' });
+            remove.addEventListener('click', () => setUi({ craftList: list.filter((_, at) => at !== index) }));
+            const name = element('span', { className: 'title', textContent: words(entry.id) });
+            return element('div', { className: 'build' }, [name, '× ', quantity, remove]);
+        });
+        return [...entries, ...planContent(list)];
+    }
+
+    /** Blueprints, time, materials and jobs for a list of things to build */
+    function planContent(list) {
+        const content = [];
+        const plan = craftPlan(list);
         const { multipliers = {} } = data.mining ?? {};
         const speeds = {
             p: multipliers.printingSpeed ?? 1,
@@ -1964,7 +2126,7 @@
         const printing = work(plan.jobs, 'p');
         const fabricating = work(plan.jobs, 'f');
         const assembling = work(plan.jobs, 's'); // At a shipyard
-        const scratch = craftPlan(ui.craftItem, ui.craftQty, true).jobs;
+        const scratch = craftPlan(list, true).jobs;
         const total = work(scratch, 'p') + work(scratch, 'f') + work(scratch, 's');
         // What you hold, with anything still in production in parentheses. Hovering says where it is.
         const holding = (id, type, total, coming) =>
@@ -1991,16 +2153,16 @@
             'Total: making every part from nothing. Jobs are counted one after another; refining and flying are not included.';
         const owned = (hull) => (data.mining?.ships ?? []).filter((ship) => hullOf(ship) === hull).length;
         // A hull is assembled from a blueprint, which may be specialised: blueprint_<hull>__<kind>
-        const isBlueprint = (id) => id === `blueprint_${ui.craftItem}` || id?.startsWith(`blueprint_${ui.craftItem}__`);
-        if (HULLS[ui.craftItem]) {
+        for (const hull of new Set(list.map((entry) => entry.id).filter((id) => HULLS[id]))) {
+            const isBlueprint = (id) => id === `blueprint_${hull}` || id?.startsWith(`blueprint_${hull}__`);
             const held =
                 (data.mining?.blueprints ?? []).some(isBlueprint) || inventory().some((item) => isBlueprint(item.id));
             content.push(
-                element('p', {
+                element('div', {
                     className: held ? 'ready' : '',
                     textContent: held
-                        ? 'Blueprint: you have one.'
-                        : 'Blueprint: none seen. Check your blueprint hold or the market.',
+                        ? `${words(hull)} blueprint: you have one.`
+                        : `${words(hull)} blueprint: none seen. Check your blueprint hold or the market.`,
                     title:
                         'Assembly at a shipyard needs the matching blueprint. Engines, lasers and bays are built ' +
                         'separately. Upgrading a ship you own takes less than this.',
@@ -2041,7 +2203,16 @@
                 plan.materials.map((entry) => {
                     return row([
                         words(entry.id),
-                        amount(entry.needed),
+                        list.length > 1
+                            ? element('span', {
+                                  className: 'explained',
+                                  textContent: amount(entry.needed),
+                                  title: Object.entries(entry.uses)
+                                      .filter(([, value]) => value > 0.005)
+                                      .map(([item, value]) => `${words(item)}: ${amount(value)}`)
+                                      .join('\n'),
+                              })
+                            : amount(entry.needed),
                         holding(entry.id, 'refined', entry.refined + entry.ore, entry.coming),
                         element('span', { textContent: amount(entry.short), className: entry.short ? '' : 'ready' }),
                         element('div', {}, sources(entry)),
@@ -2078,7 +2249,7 @@
             element('p', { className: 'muted', textContent: `Counted: ${plan.places.join(', ')}.` }),
             element('p', {
                 className: 'muted',
-                textContent: HULLS[ui.craftItem]
+                textContent: list.every((entry) => HULLS[entry.id])
                     ? 'Skill levels and fees are not checked.'
                     : 'Skill levels, design packages, blueprints and fees are not checked.',
             })
@@ -2473,6 +2644,8 @@
                 'title'
             ),
         ];
+        const logged = logCountdown();
+        if (logged) lines.push(logged);
         if (!ui.collapsed) {
             lines.push(line(first.detail, 'muted'));
             for (const cause of rest) {
@@ -2723,7 +2896,7 @@
         view.grip.hidden = ui.collapsed;
         applySize();
         view.body.hidden = ui.collapsed;
-        const content = { production: productionContent, asteroids: asteroidContent, stations: stationContent, drones: droneContent, craft: craftContent, skills: skillsContent, settings: settingsContent, inventory: inventoryContent, ships: shipsContent };
+        const content = { production: productionContent, asteroids: asteroidContent, stations: stationContent, drones: droneContent, craft: craftContent, skills: skillsContent, log: logContent, settings: settingsContent, inventory: inventoryContent, ships: shipsContent };
         view.body.replaceChildren(...(content[ui.tab] ?? productionContent)());
         const { host } = view;
         if (!host.shadowRoot?.activeElement) host.removeAttribute('role');
@@ -2732,6 +2905,8 @@
 
     /** Rebuilding on every message would interrupt scrolling and clicks, so only do it on a real change */
     function renderIfChanged() {
+        // Rebuilding would close the list while you are choosing from it
+        if (view?.host.shadowRoot?.activeElement?.hasAttribute?.('data-picker')) return;
         // Only what the open tab shows, so that mining updates do not take focus from the drone inputs.
         // Rounded so that routine mining and clock updates do not rebuild the table every time.
         const shownData = {
@@ -2765,8 +2940,18 @@
             ],
             drones: [data.position, data.mining],
             stations: [data.position, data.stations, data.jobs, data.mining?.flightSeconds],
-            // Leaves out routine mining changes, which would close the item list while you are choosing
+            // Leaves out routine mining changes
             craft: [
+                data.position,
+                data.jobs,
+                Object.values(data.stations).map((station) => [station.storage, station.ready, station.listed]),
+                Object.keys(data.asteroids),
+                data.mining?.blueprints,
+                data.mining?.material,
+                data.mining?.asteroidId,
+                data.mining?.ships,
+            ],
+            log: [
                 data.position,
                 data.jobs,
                 Object.values(data.stations).map((station) => [station.storage, station.ready, station.listed]),
@@ -3022,6 +3207,7 @@
         const craftTab = button('Craft', () => setUi({ tab: 'craft', collapsed: false }));
         const droneTab = button('Drones', () => setUi({ tab: 'drones', collapsed: false }));
         const shipTab = button('Ships', () => setUi({ tab: 'ships', collapsed: false }));
+        const logTab = button('Craft log', () => setUi({ tab: 'log', collapsed: false }));
         const inventoryTab = button('Inventory', () => setUi({ tab: 'inventory', collapsed: false }));
         const skillTab = button('Skills', () => setUi({ tab: 'skills', collapsed: false }));
         // A second press goes back to the tab you were on
@@ -3094,6 +3280,7 @@
             stationTab,
             droneTab,
             craftTab,
+            logTab,
             inventoryTab,
             shipTab,
             skillTab,
@@ -3120,7 +3307,7 @@
         }
         document.body.appendChild(host);
 
-        view = { tabs: { production: productionTab, asteroids: asteroidTab, stations: stationTab, drones: droneTab, craft: craftTab, skills: skillTab, settings: settingsTab, inventory: inventoryTab, ships: shipTab }, panel, grip, toggle, main, filters, stationFilters, inventoryFilters, body, targetBar, targetText, outline, miningBar, host };
+        view = { tabs: { production: productionTab, asteroids: asteroidTab, stations: stationTab, drones: droneTab, craft: craftTab, skills: skillTab, settings: settingsTab, inventory: inventoryTab, ships: shipTab, log: logTab }, panel, grip, toggle, main, filters, stationFilters, inventoryFilters, body, targetBar, targetText, outline, miningBar, host };
         place(panel);
         makeMovable(panel, bar);
         makeResizable(panel, body, grip);
