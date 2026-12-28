@@ -5,7 +5,7 @@ production and what your asteroids hold, and helps plan mining, hauling and craf
 
 - **Production:** jobs at each station and the time left.
 - **Asteroids:** deposits you have seen, sortable, with a map outline for the one you click. ∞ marks those your drones
-  can keep up with nonstop (dim if it needs a laser you have not fitted).
+  can keep up with nonstop (dim if you do not own the laser for it).
   Alloy deposits are listed too, with their quality, without needing the alloy laser.
 - **Stations:** services and storage.
 - **Drones:** how far out drones can haul nonstop.

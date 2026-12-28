@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Orefarer Tracker
 // @namespace    orefarer-tools
-// @version      1.7.3
+// @version      1.8.1
 // @description  Tracks your production jobs and asteroid deposits, and plans drone hauling. Sends nothing to the game. Optionally presses max in the refine dialog (off by default).
 // @author       Celasha and Claude, thank you to Bromancing_Llama, creator of the Orefarer Tools wiki and calculators
 // @license      CC-BY-NC-SA-4.0
@@ -21,7 +21,7 @@
 (function () {
     'use strict';
 
-    const VERSION = '1.7.3'; // Shown under Settings. Keep the same as @version above
+    const VERSION = '1.8.1'; // Shown under Settings. Keep the same as @version above
     const DATA_KEY = 'orefarerTracker.data';
     const UI_KEY = 'orefarerTracker.ui';
     const SERVICES = { refiners: 'Refine', '3d_printers': 'Print', factories: 'Fabricate' };
@@ -607,7 +607,15 @@
                 y: ship.y,
                 parked: Boolean(ship.parked),
                 packaged: Boolean(ship.packaged),
-                building: ship.construction?.status ?? null,
+                build: ship.construction
+                    ? {
+                          status: ship.construction.status,
+                          startedAt: ship.construction.startedAt ?? null,
+                          completesAt: ship.construction.completesAt ?? null,
+                          delivered: ship.construction.delivered ?? {},
+                          requirements: ship.construction.requirements ?? null,
+                      }
+                    : null,
                 parts: Object.values(ship.equipment ?? {})
                     .flat()
                     .filter((part) => part?.id)
@@ -910,32 +918,69 @@
         return places;
     }
 
+    /** Stations drones could drop off at: the one set now, then home, then the others, nearest to the deposit first */
+    function dropOffChoices(entry) {
+        const away = (station) => Math.hypot(entry.x - station.x, entry.y - station.y);
+        const others = Object.values(data.stations)
+            .filter((station) => station.x !== undefined && station.phase !== 'construction')
+            .sort((a, b) => away(a) - away(b));
+        const named = (point) =>
+            point && { ...point, ...others.find((station) => station.x === point.x && station.y === point.y) };
+        const current = named(dropOff());
+        return [current, named(data.mining?.home), ...others]
+            .filter(Boolean)
+            .map((station) => ({
+                name: station.name ?? 'a station',
+                x: station.x,
+                y: station.y,
+                room: station.room,
+                distance: away(station),
+                current: current !== null && station.x === current.x && station.y === current.y,
+            }));
+    }
+
     /**
-     * How a deposit could be mined nonstop: with the fitted laser, or else with one you would have to fit.
-     * @returns {?{fitted: boolean, rate: number, laser: ?object, places: ?Set<string>}} null if drones cannot keep up
+     * How a deposit could be mined nonstop. A laser you own is tried first, at any drop-off station; only if you
+     * own none, one you would have to get.
+     * @returns {?{owned: boolean, fitted: boolean, rate: number, station: object, laser: ?object,
+     *     places: ?Set<string>}} null if drones cannot keep up
      */
     function nonstopOption(entry, drones, spares) {
         const material = entry.material.replace(/ /g, '_');
-        const distance = homeDistance(entry);
-        if (distance === null) return null;
-        const keepsUp = (rate) => rate !== null && distance <= sustainableDistance(drones, rate);
-        const fittedRate = miningRate(material);
-        if (keepsUp(fittedRate)) return { fitted: true, rate: fittedRate };
-
-        const usable = LASERS.filter((laser) => laser.materials.includes(material));
-        const owned = usable.filter((laser) => spares.has(laser.id));
-        // Fastest of yours that the drones can keep up with. With none of yours, the slowest there is
-        const candidates = owned.length
-            ? owned.sort((a, b) => b.tier - a.tier)
-            : fittedRate === null
-              ? usable.sort((a, b) => a.tier - b.tier).slice(0, 1)
-              : [];
+        const stations = dropOffChoices(entry);
+        const reach = (rate) => {
+            const furthest = sustainableDistance(drones, rate);
+            return stations.find((station) => station.distance <= furthest);
+        };
         const talent = data.mining?.multipliers.mining?.[material] ?? 1;
-        for (const laser of candidates) {
-            const rate = LASER_RATE[laser.tier] * talent;
-            if (keepsUp(rate)) return { fitted: false, rate, laser, places: spares.get(laser.id) ?? null };
+        const usable = LASERS.filter((laser) => laser.materials.includes(material));
+        const fittedRate = miningRate(material);
+        const spare = usable
+            .filter((laser) => spares.has(laser.id))
+            .sort((a, b) => b.tier - a.tier)
+            .map((laser) => ({ owned: true, fitted: false, laser, rate: LASER_RATE[laser.tier] * talent }));
+        const mine = [...(fittedRate === null ? [] : [{ owned: true, fitted: true, rate: fittedRate }]), ...spare];
+        // With none of your own, the slowest there is, which drones keep up with from furthest away
+        const unowned = usable
+            .sort((a, b) => a.tier - b.tier)
+            .slice(0, 1)
+            .map((laser) => ({ owned: false, fitted: false, laser, rate: LASER_RATE[laser.tier] * talent }));
+        for (const choice of mine.length ? mine : unowned) {
+            const station = reach(choice.rate);
+            if (station) return { ...choice, station, places: spares.get(choice.laser?.id) ?? null };
         }
         return null;
+    }
+
+    /** What would have to change from how you are set up now, in words. Empty if nothing */
+    function changesNeeded(option) {
+        const changes = [];
+        if (!option.fitted) changes.push(`Fit a ${laserNeeded(option)}`);
+        if (!option.station.current) {
+            const { name, x, y } = option.station;
+            changes.push(`Set your drones to drop off at ${name} (${x}, ${y}).`);
+        }
+        return changes;
     }
 
     /** What it takes to use a laser that is not fitted */
@@ -966,8 +1011,13 @@
         return best;
     }
 
-    const homeDistance = (point) =>
-        data.mining?.home ? Math.hypot(point.x - data.mining.home.x, point.y - data.mining.home.y) : null;
+    /** Where your drones drop off: the station you chose for them, or home */
+    const dropOff = () => data.mining?.unload ?? data.mining?.home ?? null;
+
+    const haulDistance = (point) => {
+        const station = dropOff();
+        return station ? Math.hypot(point.x - station.x, point.y - station.y) : null;
+    };
 
     /** @returns {boolean} Whether the message could have changed anything */
     function readMessage(message) {
@@ -1354,6 +1404,34 @@
 
     const hullOf = (ship) => Object.keys(HULLS).find((id) => HULLS[id][0] === ship.type && HULLS[id][1] === ship.tier);
 
+    /** Whether a ship is still at the shipyard. A finished or cancelled project is not */
+    const underConstruction = (ship) =>
+        Boolean(ship.build) &&
+        ship.build.status !== 'cancelled' &&
+        !(ship.build.status === 'building' && ship.build.completesAt !== null && ship.build.completesAt <= serverNow());
+
+    /** A line saying how a shipyard project is going, kept up to date */
+    function buildProgress(ship) {
+        return timed('div', (node) => {
+            const { status, completesAt, delivered, requirements } = ship.build;
+            const left = completesAt === null ? null : completesAt - serverNow();
+            const time = left === null ? '' : left > 0 ? `ready in ${duration(left)}` : 'finished';
+            if (status === 'funding') {
+                // What the shipyard still waits for. Without its own list, the hull's usual materials
+                const needed = requirements ?? RECIPES[hullOf(ship)]?.[2] ?? {};
+                const missing = Object.entries(needed)
+                    .map(([id, total]) => [id, total - Number(delivered[id] ?? 0)])
+                    .filter(([, amountLeft]) => amountLeft > 0.005)
+                    .map(([id, amountLeft]) => `${amount(amountLeft)} ${words(id)}`);
+                node.textContent = `Shipyard: waiting for ${missing.join(', ') || 'deliveries'}`;
+            } else if (status === 'building') {
+                node.textContent = `Shipyard: being assembled, ${time || 'time not seen'}`;
+            } else {
+                node.textContent = `Shipyard: ${words(status).toLowerCase()}${time ? `, ${time}` : ''}`;
+            }
+        });
+    }
+
     /** Where a ship is, as far as the game has said */
     function shipPlace(ship) {
         const point = ship.active ? data.position : Number.isFinite(ship.x) ? { x: ship.x, y: ship.y } : null;
@@ -1380,7 +1458,6 @@
                     ship.name && ship.name !== hull ? hull : '',
                     ship.active ? 'you are flying this one' : '',
                     ship.packaged ? 'packaged' : '',
-                    ship.building ? `shipyard: ${ship.building}` : '',
                 ].filter(Boolean);
                 return element('div', { className: 'card ship' }, [
                     element('div', {}, [
@@ -1388,6 +1465,7 @@
                         element('span', { className: 'muted', textContent: ` ${notes.join(' · ')}` }),
                     ]),
                     element('div', {}, shipPlace(ship)),
+                    underConstruction(ship) ? buildProgress(ship) : '',
                     element('div', {
                         className: 'muted',
                         textContent: ship.parts.length ? `Fitted: ${ship.parts.map(words).join(', ')}` : 'Nothing fitted',
@@ -1572,7 +1650,21 @@
 
     function productionContent() {
         const jobs = Object.values(data.jobs);
+        const ships = (data.mining?.ships ?? []).filter(underConstruction);
+        const shipyard = ships.length
+            ? [
+                  element('h4', { textContent: 'Ships at the shipyard' }),
+                  ...ships.map((ship) =>
+                      element('div', { className: 'card ship' }, [
+                          element('strong', { textContent: ship.name ?? words(hullOf(ship) ?? ship.type) }),
+                          element('div', {}, shipPlace(ship)),
+                          buildProgress(ship),
+                      ])
+                  ),
+              ]
+            : [];
         if (!jobs.length) {
+            if (ships.length) return shipyard;
             return [element('p', { textContent: "No jobs seen yet. Open a station's panel in the game." })];
         }
         const soonest = (a, b) => (a.completesAt ?? Infinity) - (b.completesAt ?? Infinity);
@@ -1604,7 +1696,7 @@
             });
             return [heading, table(['Kind', 'Output', 'Time left', ''], rows)];
         });
-        return sections;
+        return [...shipyard, ...sections];
     }
 
     const unknown = (title) => element('span', { className: 'explained', textContent: '?', title });
@@ -2154,7 +2246,11 @@
         heading.title =
             'Remaining: the jobs still to start, plus the time left on running jobs whose parts this needs. ' +
             'Total: making every part from nothing. Jobs are counted one after another; refining and flying are not included.';
-        const owned = (hull) => (data.mining?.ships ?? []).filter((ship) => hullOf(ship) === hull).length;
+        const owned = (hull) => {
+            const ships = (data.mining?.ships ?? []).filter((ship) => hullOf(ship) === hull);
+            const coming = ships.filter(underConstruction).length;
+            return coming ? `${ships.length - coming} (+${coming})` : String(ships.length);
+        };
         // A hull is assembled from a blueprint, which may be specialised: blueprint_<hull>__<kind>
         for (const hull of new Set(list.map((entry) => entry.id).filter((id) => HULLS[id]))) {
             const isBlueprint = (id) => id === `blueprint_${hull}` || id?.startsWith(`blueprint_${hull}__`);
@@ -2241,8 +2337,8 @@
                         job.kind === 's'
                             ? element('span', {
                                   className: 'explained',
-                                  textContent: String(owned(job.id)),
-                                  title: 'Ships of this kind you own',
+                                  textContent: owned(job.id),
+                                  title: 'Ships of this kind you own. (+ ) is at the shipyard',
                               })
                             : holding(job.id, 'printed', job.have, job.coming),
                         jobTime(job),
@@ -2322,7 +2418,7 @@
             changeFleet((next) => next.push({ id: 'hauling_drone_t1_capacity', qty: 1 }))
         );
 
-        const automatic = homeDistance(data.position ?? mining.home ?? { x: 0, y: 0 });
+        const automatic = haulDistance(data.position ?? dropOff() ?? { x: 0, y: 0 });
         const distance = ui.distance === '' ? (automatic ?? 0) : Math.max(0, Number(ui.distance) || 0);
         const carried = hauling(drones, distance);
         const flying = drones.filter((drone) => distance > 0 && distance <= drone.range);
@@ -2436,12 +2532,12 @@
         );
     }
 
-    /** Output, how long it lasts, fuel and storage for mining one deposit nonstop from home */
+    /** Output, how long it lasts, fuel and storage for mining one deposit nonstop from your drop-off station */
     function nonstopFigures(entry, drones, option) {
         const id = entry.material.replace(/ /g, '_');
-        const { rate } = option;
+        const { rate, station } = option;
         const perHour = rate * 3600;
-        const distance = homeDistance(entry);
+        const { distance } = station;
 
         const already = data.mining.asteroidId === entry.asteroidId && data.mining.material === id;
         const drain = already ? Math.max(entry.drain ?? 0, rate) : (entry.drain ?? 0) + rate;
@@ -2453,21 +2549,18 @@
         const fuelPerHour = distance > 0 ? (burnPerSecond / hauling(drones, distance)) * perHour : 0;
 
         const lines = [
-            ...(option.fitted ? [] : [`With a ${laserNeeded(option)}`]),
+            ...changesNeeded(option),
             `Per hour: ${Math.round(perHour).toLocaleString()} m³ ore, ${(perHour * entry.quality).toFixed(1)} m³ refined`,
             `Lasts: ${duration(lasts)}${drain - rate > 0.001 ? ', counting other miners' : ''}` +
                 ` (${Math.round(rate * lasts).toLocaleString()} m³ for you)`,
             `Drone fuel: ${fuelPerHour.toFixed(2)} m³ per hour, ${((fuelPerHour * lasts) / 3600).toFixed(1)} m³ in all`,
         ];
-        const home = Object.values(data.stations).find(
-            (station) => station.x === data.mining.home.x && station.y === data.mining.home.y
-        );
-        if (home?.room === undefined) {
-            lines.push('Storage: not checked. Open your home station in the game.');
+        if (station.room === undefined) {
+            lines.push(`Storage: not checked. Open ${station.name} in the game.`);
         } else {
-            const fills = home.room / rate;
+            const fills = station.room / rate;
             lines.push(
-                `Storage at ${home.name}: room for ${Math.round(home.room).toLocaleString()} m³, ` +
+                `Storage at ${station.name}: room for ${Math.round(station.room).toLocaleString()} m³, ` +
                     (fills < lasts ? `full in ${duration(fills)}, then drones wait` : 'enough for all of it')
             );
         }
@@ -2795,22 +2888,30 @@
         const drones = data.mining ? fleetStats() : [];
         const spares = data.mining ? sparedLasers() : new Map();
         const options = new Map(rows.map((entry) => [entry, data.mining ? nonstopOption(entry, drones, spares) : null]));
-        const rank = (entry) => (options.get(entry) ? (options.get(entry).fitted ? 2 : 1) : 0);
+        // Ready as you are first, then with a change, then needing a laser you do not have
+        const rank = (entry) => {
+            const option = options.get(entry);
+            if (!option) return 0;
+            return !option.owned ? 1 : changesNeeded(option).length ? 2 : 3;
+        };
         let marked = false;
         const depositKey = (entry) => `${entry.x},${entry.y},${entry.material}`;
         const nonstop = (entry, option) => {
             marked = true;
             const symbol = element('span', { textContent: '∞' });
-            if (!option.fitted) symbol.style.opacity = '0.45';
+            if (!option.owned) symbol.style.opacity = '0.45';
             const name = element('span', { className: 'ready explained' }, [symbol, ` ${words(entry.material)}`]);
-            name.title =
-                (option.fitted
-                    ? '∞ = nonstop mining with your fitted laser. '
-                    : `Dim ∞ = nonstop mining, but with a laser that is not fitted: ${laserNeeded(option)} `) +
-                `Your drone plan (Drones tab) can haul ${words(entry.material)} from here as fast as you mine it. ` +
-                `Measured from your home station: ${homeDistance(entry).toFixed(1)} away. ` +
-                'Click for output per hour and how long it lasts.' +
-                (entry.recipe ? ` ${entry.recipe}` : '');
+            const changes = changesNeeded(option);
+            name.title = [
+                option.owned
+                    ? '∞ = you can mine this nonstop with a laser you own.'
+                    : 'Dim ∞ = nonstop mining is possible, but with a laser you do not own.',
+                ...(changes.length ? changes : ['You are set up for it now.']),
+                `Your drone plan (Drones tab) can haul ${words(entry.material)} as fast as you mine it, ` +
+                    `${option.station.distance.toFixed(1)} from ${option.station.name}.`,
+                'Click for output per hour and how long it lasts.',
+                ...(entry.recipe ? [entry.recipe] : []),
+            ].join('\n');
             name.addEventListener('click', () => {
                 if (!openDeposits.delete(depositKey(entry))) openDeposits.add(depositKey(entry));
                 render();
@@ -2874,7 +2975,7 @@
             ];
         };
         const headings = [
-            heading('material', 'Material', 'Sorts ∞ (nonstop) deposits to the top, bright before dim, then by name'),
+            heading('material', 'Material', 'Sorts ∞ (nonstop) deposits to the top: ready now, then needing a change, then dim. Then by name'),
             heading('mass', 'Mass', 'm³ left in the deposit'),
             heading('quality', 'Quality', 'Share of the ore that refines into material'),
             heading('at', 'At', 'Map coordinates (x, y)'),
@@ -2885,7 +2986,7 @@
         ];
         const content = [table(headings, shown)];
         if (marked) {
-            content.unshift(element('p', { className: 'muted', textContent: '∞ = your drones can keep up from home (dim: needs another laser). Click one for figures.' }));
+            content.unshift(element('p', { className: 'muted', textContent: '∞ = drones can keep up (dim: you do not own the laser). Hover for what to change, click for figures.' }));
         }
         if (rows.length > shown.length) {
             content.push(element('p', { textContent: `Showing ${shown.length} of ${rows.length}. Search to narrow.` }));
@@ -2921,7 +3022,7 @@
         // Only what the open tab shows, so that mining updates do not take focus from the drone inputs.
         // Rounded so that routine mining and clock updates do not rebuild the table every time.
         const shownData = {
-            production: [data.jobs],
+            production: [data.jobs, data.mining?.ships],
             inventory: [
                 data.jobs,
                 data.prices,
