@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Orefarer Tracker
 // @namespace    orefarer-tools
-// @version      1.14.0
+// @version      1.15.0
 // @description  Tracks your production jobs and asteroid deposits, and plans drone hauling. Sends nothing to the game. Optionally presses max in the refine dialog (off by default).
 // @author       Celasha and Claude, thank you to Bromancing_Llama, creator of the Orefarer Tools wiki and calculators
 // @license      CC-BY-NC-SA-4.0
@@ -21,7 +21,7 @@
 (function () {
     'use strict';
 
-    const VERSION = '1.14.0'; // Shown under Settings. Keep the same as @version above
+    const VERSION = '1.15.0'; // Shown under Settings. Keep the same as @version above
     const DATA_KEY = 'orefarerTracker.data';
     const UI_KEY = 'orefarerTracker.ui';
     const SERVICES = { refiners: 'Refine', '3d_printers': 'Print', factories: 'Fabricate' };
@@ -349,7 +349,6 @@
         craftQty: 1,
         craftList: null, // Your craft log: [{ id, qty }]
         skillTarget: null, // Captain level you are aiming for
-        skillLoop: '-1,-1', // Which way the flying loop goes from home
         autoMax: false, // Press max in the refine dialog. Off unless you turn it on
         countReady: true, // Count market goods waiting to be collected as yours
         countListed: true, // Count goods you have listed for sale as yours
@@ -749,6 +748,19 @@
         if (!Number.isFinite(captain)) return;
         closeSettledFlight();
         const route = self.route ?? null;
+        // A finished or abandoned flight leaves every tile it passed over visited
+        if (data.underway && route?.startedAt !== data.underway.startedAt) {
+            const end = route ? route.from : data.position;
+            if (end) markVisited(tilesAlong(data.underway.from, end));
+            data.underway = null;
+        }
+        if (route) {
+            data.underway = {
+                from: { x: route.from.x, y: route.from.y },
+                to: { x: route.to.x, y: route.to.y },
+                startedAt: route.startedAt,
+            };
+        }
         data.skills = {
             captain,
             explorer: explorer ?? 0,
@@ -770,6 +782,76 @@
                 explorer: explorer ?? 0,
             };
         }
+    }
+
+    // ---------------------------------------------------------------- Where you have been
+    // The game only sends visited tiles for the area in view, so they are remembered as they arrive, and the tiles
+    // under your own flights are added.
+
+    /** The tiles a straight flight passes over, without the one it starts on */
+    function tilesAlong(from, to) {
+        const steps = Math.max(1, Math.ceil(gap(from, to) * 2));
+        const keys = new Set();
+        for (let i = 1; i <= steps; i++) {
+            keys.add(
+                `${Math.round(from.x + ((to.x - from.x) * i) / steps)},${Math.round(from.y + ((to.y - from.y) * i) / steps)}`
+            );
+        }
+        keys.delete(`${Math.round(from.x)},${Math.round(from.y)}`);
+        return [...keys];
+    }
+
+    function markVisited(keys) {
+        data.visited ??= {};
+        for (const key of keys) data.visited[key] = 1;
+    }
+
+    function knownVisited() {
+        const known = new Set(Object.keys(data.visited ?? {}));
+        for (const { from, to } of [...(data.flights ?? []), ...(data.underway ? [data.underway] : [])]) {
+            for (const key of tilesAlong(from, to)) known.add(key);
+        }
+        return known;
+    }
+
+    let routeCache = null; // Looking at every tile in reach is too slow to repeat on each redraw
+
+    /** Up to three destinations in different directions, those crossing the most new space first */
+    function flightIdeas(start, leg, home) {
+        const known = knownVisited();
+        const key = [start.x, start.y, leg, home?.x, home?.y, known.size].join();
+        if (routeCache?.key === key) return routeCache.ideas;
+        const found = [];
+        const x0 = Math.round(start.x);
+        const y0 = Math.round(start.y);
+        for (let x = x0 - leg; x <= x0 + leg; x++) {
+            for (let y = y0 - leg; y <= y0 + leg; y++) {
+                const to = { x, y };
+                const distance = gap(start, to);
+                if (distance > leg || distance < leg / 2) continue;
+                const path = tilesAlong(start, to);
+                const fresh = path.reduce((count, tile) => count + (known.has(tile) ? 0 : 1), 0);
+                found.push({
+                    to,
+                    distance,
+                    tiles: path.length,
+                    fresh,
+                    share: Math.round((fresh / path.length) * 50) / 50,
+                    angle: Math.atan2(y - start.y, x - start.x),
+                    homeward: home ? gap(to, home) : 0,
+                });
+            }
+        }
+        // As much new space as possible, then the longest flight, then the one ending nearest home
+        found.sort((a, b) => b.share - a.share || Math.round(b.distance) - Math.round(a.distance) || a.homeward - b.homeward);
+        const apart = (a, b) => Math.abs(Math.atan2(Math.sin(a - b), Math.cos(a - b))) >= Math.PI / 3;
+        const ideas = [];
+        for (const idea of found) {
+            if (ideas.every((other) => apart(other.angle, idea.angle))) ideas.push(idea);
+            if (ideas.length === 3) break;
+        }
+        routeCache = { key, ideas };
+        return ideas;
     }
 
     /** Total XP needed to reach a level, from the game's own curve */
@@ -834,42 +916,42 @@
             ),
         ];
 
-        content.push(element('h4', { textContent: 'Route' }));
-        const home = data.mining?.home;
-        if (!home) {
-            content.push(line('Your home has not been seen yet.'));
+        content.push(element('h4', { textContent: 'Where to fly next' }));
+        const start = skills.to ?? skills.at;
+        if (!start || !data.mining) {
+            content.push(line('Your ship has not been seen yet.'));
         } else {
             const leg = LEG_LIMIT[data.mining.shipTier] ?? 50;
-            const loop = element(
-                'select',
-                {},
-                ['-1,-1', '1,-1', '1,1', '-1,1'].map((value) => {
-                    const [x, y] = value.split(',').map(Number);
-                    return element('option', { value, textContent: `towards (${home.x + x * leg}, ${home.y + y * leg})` });
-                })
-            );
-            loop.value = ui.skillLoop;
-            loop.addEventListener('change', () => setUi({ skillLoop: loop.value }));
-            const [sx, sy] = ui.skillLoop.split(',').map(Number);
-            const corners = [
-                { x: home.x, y: home.y },
-                { x: home.x + sx * leg, y: home.y },
-                { x: home.x + sx * leg, y: home.y + sy * leg },
-                { x: home.x, y: home.y + sy * leg },
-            ];
-            const here = skills.to ?? skills.at;
-            const index = here ? corners.findIndex((corner) => gap(corner, here) < 0.01) : -1;
-            const nearest = [...corners].sort((a, b) => (here ? gap(a, here) - gap(b, here) : 0))[0];
-            const next = index >= 0 ? corners[(index + 1) % corners.length] : nearest;
-            const label = index < 0 ? 'Join the loop at ' : skills.to ? 'After this flight: ' : 'Next leg: ';
+            const plain = repeat ?? 1;
+            const newer = found ?? 1.3;
+            const rows = flightIdeas(start, leg, data.mining.home).map((idea) => {
+                const xp = Math.round(idea.distance * (plain + (newer - plain) * (idea.fresh / idea.tiles)));
+                return row([
+                    coordinates(idea.to),
+                    idea.distance.toFixed(0),
+                    `${idea.fresh} of ${idea.tiles}`,
+                    `~${xp}`,
+                    seconds ? duration(idea.distance * seconds) : '?',
+                ]);
+            });
             content.push(
-                element('label', {}, ['Loop from home ', loop]),
-                element('div', {}, [label, coordinates(next)]),
-                line(
-                    `${corners.map((corner) => `(${corner.x}, ${corner.y})`).join(' → ')} → home, ` +
-                        `${4 * leg} distance a lap. Change direction each lap to keep finding new space.`
+                line(`${skills.to ? 'After this flight, from' : 'From'} ${+start.x.toFixed(1)}, ${+start.y.toFixed(1)}`),
+                table(
+                    [
+                        ['Fly to', 'Click a destination to outline it on the map.'],
+                        'Distance',
+                        [
+                            'New tiles',
+                            'Tiles on the way you have not visited, as far as the tracker knows. It knows your flights ' +
+                                'it has seen and the parts of the map you have viewed, so older ground can still count as new.',
+                        ],
+                        ['Captain XP', '~ means an estimate, from the XP per distance above.'],
+                        'Time',
+                    ],
+                    rows
                 )
             );
+            if (newer <= plain) content.push(line('So far new space has not paid more than repeat space.'));
         }
 
         if (flights.length) {
@@ -1155,6 +1237,8 @@
         if (Array.isArray(body.hotspots)) {
             data.hotspots = body.hotspots.map(({ x, y, materialId }) => ({ x, y, materialId }));
         }
+        // Radar surveys show a tile without your having been there
+        markVisited((body.visits ?? []).filter((visit) => !visit.radarSurvey).map(({ x, y }) => `${x},${y}`));
         if (Number.isFinite(body.now)) data.clockOffset = body.now - Date.now() / 1000;
         if (body.self?.id) data.selfId = body.self.id;
         if (body.self) {
@@ -1222,6 +1306,16 @@
         renderIfChanged();
     }
 
+    /** The new route comes back in the answer to your travel request, well before it shows up on the socket */
+    function readTravel(route) {
+        const whole = [route?.from?.x, route?.from?.y, route?.to?.x, route?.to?.y, route?.startedAt, route?.arrivesAt];
+        if (!ownState || !whole.every(Number.isFinite)) return;
+        ownState = { ...ownState, route, position: { x: route.from.x, y: route.from.y } };
+        readSelf(ownState);
+        save(DATA_KEY, data);
+        renderIfChanged();
+    }
+
     if (typeof page.fetch === 'function') {
         const nativeFetch = page.fetch;
         page.fetch = function (...args) {
@@ -1232,6 +1326,12 @@
                     .then((response) => (response.ok ? response.clone().json() : null))
                     .then(readPrices)
                     .catch((error) => console.warn('[OrefarerTracker] Could not read market prices:', error));
+            }
+            if (/\/api\/travel(\/stop-nearby)?(\?|$)/.test(url)) {
+                answer
+                    .then((response) => (response.ok ? response.clone().json() : null))
+                    .then(readTravel)
+                    .catch((error) => console.warn('[OrefarerTracker] Could not read your new route:', error));
             }
             return answer;
         };

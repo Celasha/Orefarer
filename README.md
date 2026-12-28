@@ -19,7 +19,7 @@ production and what your asteroids hold, and helps plan mining, hauling and craf
 - **Settings:** among other things, which finished station jobs pop up a notice.
 - **Map:** a glow on where you are flying, hotspot names and an outline of how far one flight can go.
 - **Ships:** the ships you own, where they are and what is fitted. The Craft tab can plan building one.
-- **Skills:** Captain XP to your target level, measured from your own flights, and a loop to fly.
+- **Skills:** Captain XP to your target level, measured from your own flights, and where to fly next to cross the most new space.
 - While mining, it shows when mining will stop and why, and fill times on your cargo. While your drones are
   carrying, the game's mining box also shows what will stop you first. Daily tasks for
   the ore you are mining show how long they will take.
