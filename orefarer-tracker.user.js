@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Orefarer Tracker
 // @namespace    orefarer-tools
-// @version      1.11.0
+// @version      1.12.0
 // @description  Tracks your production jobs and asteroid deposits, and plans drone hauling. Sends nothing to the game. Optionally presses max in the refine dialog (off by default).
 // @author       Celasha and Claude, thank you to Bromancing_Llama, creator of the Orefarer Tools wiki and calculators
 // @license      CC-BY-NC-SA-4.0
@@ -21,7 +21,7 @@
 (function () {
     'use strict';
 
-    const VERSION = '1.11.0'; // Shown under Settings. Keep the same as @version above
+    const VERSION = '1.12.0'; // Shown under Settings. Keep the same as @version above
     const DATA_KEY = 'orefarerTracker.data';
     const UI_KEY = 'orefarerTracker.ui';
     const SERVICES = { refiners: 'Refine', '3d_printers': 'Print', factories: 'Fabricate' };
@@ -359,8 +359,10 @@
         profitReverse: false,
         profitSearch: '',
         profitFromStock: false,
-        hiddenNotices: [], // Kinds of station job whose pop-up notice is hidden
+        hiddenNotices: [], // Kinds of pop-up notice you have hidden
         hideTimeUntilFull: false, // Hide the game's own figure while drones keep up
+        showHotspots: false, // Name each hotspot on the game's map
+        showRange: false, // Circle how far one flight can go
         lastTab: 'production', // Where the cogwheel goes back to
     });
     const openItems = new Set(); // Inventory rows showing where the item is
@@ -636,6 +638,14 @@
             bayCapacity: bay ? (bay[1] - 1) * 2 + Number(bay[2]) : 0,
             owned,
             credits: Number(self.credits),
+            route: self.route
+                ? {
+                      from: { x: self.route.from.x, y: self.route.from.y },
+                      to: { x: self.route.to.x, y: self.route.to.y },
+                      startedAt: self.route.startedAt,
+                      arrivesAt: self.route.arrivesAt,
+                  }
+                : null,
             flying: Boolean(self.route),
             ships: (self.ships ?? []).map((ship) => ({
                 id: ship.id,
@@ -1138,6 +1148,9 @@
         }
         if (message?.type !== 'snapshot' && message?.type !== 'world') return false;
         const body = message.data ?? {};
+        if (Array.isArray(body.hotspots)) {
+            data.hotspots = body.hotspots.map(({ x, y, materialId }) => ({ x, y, materialId }));
+        }
         if (Number.isFinite(body.now)) data.clockOffset = body.now - Date.now() / 1000;
         if (body.self?.id) data.selfId = body.self.id;
         if (body.self) {
@@ -1989,6 +2002,18 @@
             cells.map((cell) => element('td', {}, [cell]))
         );
 
+    /** A tick box that shows or hides one kind of the game's pop-ups */
+    function noticeSetting(kind, label) {
+        const box = element('input', { type: 'checkbox', checked: !ui.hiddenNotices.includes(kind) });
+        box.addEventListener('change', () => {
+            const others = ui.hiddenNotices.filter((other) => other !== kind);
+            setUi({ hiddenNotices: box.checked ? others : [...others, kind] });
+            filterNotices();
+        });
+        const title = `Untick to hide the game's "${label}" pop-up. It is only hidden on screen: nothing is dismissed.`;
+        return element('div', {}, [element('label', { title }, [box, ` ${label}`])]);
+    }
+
     function settingsContent() {
         const setting = (key, label, explanation) => {
             const box = element('input', { type: 'checkbox', checked: ui[key] });
@@ -2015,6 +2040,18 @@
                 'Show alloy deposits',
                 'Adds a row wherever an asteroid has both metals of an alloy. No alloy laser is needed to see them.'
             ),
+            element('h4', { textContent: 'Map' }),
+            setting(
+                'showHotspots',
+                'Name the hotspots',
+                'Writes the material on each hotspot the game has sent, over the map.'
+            ),
+            setting(
+                'showRange',
+                'Outline how far one flight can go',
+                'A dashed line around the tiles one flight can reach from your ship: beyond it the game says Too far. ' +
+                    'It moves with you as you fly. Pan or zoom out to see it.'
+            ),
             element('h4', { textContent: 'Mining' }),
             setting(
                 'hideTimeUntilFull',
@@ -2023,17 +2060,9 @@
                     "The game's figure does not count them."
             ),
             element('h4', { textContent: 'Pop-up notices for finished station jobs' }),
-            ...JOB_NOTICES.map(([kind, label]) => {
-                const box = element('input', { type: 'checkbox', checked: !ui.hiddenNotices.includes(kind) });
-                box.addEventListener('change', () => {
-                    const others = ui.hiddenNotices.filter((other) => other !== kind);
-                    setUi({ hiddenNotices: box.checked ? others : [...others, kind] });
-                    filterNotices();
-                });
-                const title = `Untick to hide the game's pop-up when a ${label.toLowerCase()} job finishes. ` +
-                    'It is only hidden on screen, and stays in your notifications.';
-                return element('div', {}, [element('label', { title }, [box, ` ${label}`])]);
-            }),
+            ...JOB_NOTICES.map(([kind, label]) => noticeSetting(kind, label)),
+            element('h4', { textContent: 'Other pop-up notices' }),
+            ...OTHER_NOTICES.map(([kind, label]) => noticeSetting(kind, label)),
             element('h4', { textContent: 'Game dialogs' }),
             setting(
                 'autoMax',
@@ -3340,6 +3369,147 @@
         });
     }
 
+    // ---- Hotspot names and the flight limit, drawn over the game's map
+    // The game's map sits in layer 0 and its windows in 40 and up, so layer 10 is over the map and under them
+
+    const FLIGHT_LIMIT = { 1: 50, 2: 75, 3: 100, 4: 100 }; // Longest single flight by ship tier, as the game has it
+    let overlay = null; // { frame, range, edge, labels }
+
+    /** The bottom edge was gathered column by column, each as right then left. Walk the columns backwards */
+    const reversedPairs = (points) =>
+        points.reduce((out, point, index) => (index % 2 ? out : [point, points[index + 1], ...out]), []);
+
+    /**
+     * The edge of the tiles within one flight, following tile sides, so none is left half in and half out.
+     * In tiles from the starting point, with down positive. The game's test is the straight distance to a tile.
+     */
+    function reachOutline(from, limit) {
+        const top = [];
+        const bottom = [];
+        for (let x = Math.ceil(from.x - limit); x <= Math.floor(from.x + limit); x++) {
+            const reach = Math.sqrt(limit * limit - (x - from.x) ** 2);
+            const highest = Math.floor(from.y + reach);
+            const lowest = Math.ceil(from.y - reach);
+            if (highest < lowest) continue;
+            const [left, right] = [x - 0.5 - from.x, x + 0.5 - from.x];
+            const up = from.y - (highest + 0.5);
+            const down = from.y - (lowest - 0.5);
+            top.push(`${left} ${up}`, `${right} ${up}`);
+            bottom.push(`${right} ${down}`, `${left} ${down}`);
+        }
+        // Along the top from left to right, then back along the bottom
+        return `M${[...top, ...reversedPairs(bottom)].join('L')}Z`;
+    }
+    let mapping = false;
+
+    /** Where the ship is this moment, which is where the game measures Too far from. In flight it moves evenly */
+    function shipNow() {
+        const route = data.mining?.route;
+        if (!route || !(route.arrivesAt > route.startedAt)) return data.position;
+        const along = Math.min(1, Math.max(0, (serverNow() - route.startedAt) / (route.arrivesAt - route.startedAt)));
+        return {
+            x: route.from.x + (route.to.x - route.from.x) * along,
+            y: route.from.y + (route.to.y - route.from.y) * along,
+        };
+    }
+
+    function mapOverlay() {
+        if (overlay) return overlay;
+        const host = element('div');
+        const node = (style) => {
+            const made = element('div');
+            made.style.cssText = style;
+            return made;
+        };
+        const frame = node('position:fixed;overflow:hidden;pointer-events:none;z-index:10');
+        const svg = (name) => document.createElementNS('http://www.w3.org/2000/svg', name);
+        const range = svg('svg');
+        range.style.cssText = 'position:absolute;inset:0;width:100%;height:100%;overflow:visible';
+        const edge = svg('path');
+        for (const [key, value] of Object.entries({
+            fill: 'none',
+            stroke: '#6fc3ff',
+            'stroke-width': '2',
+            'stroke-dasharray': '6 4',
+            'vector-effect': 'non-scaling-stroke', // The line stays 2 px however far the map is zoomed
+        })) {
+            edge.setAttribute(key, value);
+        }
+        range.append(edge);
+        const labels = node('position:absolute;inset:0');
+        frame.append(range, labels);
+        host.setAttribute('data-orefarer-map', '');
+        host.attachShadow({ mode: 'open' }).append(frame);
+        document.body.appendChild(host);
+        overlay = { frame, range, edge, labels };
+        return overlay;
+    }
+
+    function drawMapExtras() {
+        const map = (ui.showHotspots || ui.showRange) && mapView();
+        if (!map) {
+            if (overlay) overlay.frame.hidden = true;
+            if (overlay) overlay.frame.style.display = 'none';
+            return;
+        }
+        const { frame, range, edge, labels } = mapOverlay();
+        const { box, center, offset, size, scale } = map;
+        Object.assign(frame.style, {
+            display: '',
+            left: `${box.left}px`,
+            top: `${box.top}px`,
+            width: `${box.width}px`,
+            height: `${box.height}px`,
+        });
+        frame.hidden = false;
+        // Where a tile's middle is, measured from the map's top left corner
+        const spot = (point) => ({
+            x: box.width / 2 + (offset.x + (point.x - center.x) * size) * scale,
+            y: box.height / 2 + (offset.y - (point.y - center.y) * size) * scale,
+        });
+
+        const ship = shipNow();
+        // To a hundredth of a tile, so the path is only worked out again once the ship has moved that far
+        const from = ship && { x: Math.round(ship.x * 100) / 100, y: Math.round(ship.y * 100) / 100 };
+        range.style.display = ui.showRange && from ? '' : 'none';
+        if (ui.showRange && from) {
+            const limit = FLIGHT_LIMIT[data.mining?.shipTier] ?? 50;
+            const key = `${from.x},${from.y},${limit}`;
+            if (overlay.key !== key) {
+                overlay.key = key;
+                edge.setAttribute('d', reachOutline(from, limit));
+            }
+            const { x, y } = spot(from);
+            edge.setAttribute('transform', `translate(${x} ${y}) scale(${size * scale})`);
+        }
+
+        const shown = (ui.showHotspots ? (data.hotspots ?? []) : [])
+            .map((hotspot) => ({ ...spot(hotspot), name: words(hotspot.materialId) }))
+            .filter(({ x, y }) => x > -40 && x < box.width + 40 && y > -20 && y < box.height + 20);
+        while (labels.children.length < shown.length) {
+            const label = element('div');
+            label.style.cssText =
+                'position:absolute;transform:translate(-50%,-50%);font:bold 11px sans-serif;color:#ffe08a;' +
+                'background:#15181dcc;border-radius:3px;padding:0 4px;white-space:nowrap';
+            labels.append(label);
+        }
+        [...labels.children].forEach((label, index) => {
+            const hotspot = shown[index];
+            label.style.display = hotspot ? '' : 'none';
+            if (!hotspot) return;
+            label.style.left = `${hotspot.x}px`;
+            label.style.top = `${hotspot.y}px`;
+            if (label.textContent !== hotspot.name) label.textContent = hotspot.name;
+        });
+    }
+
+    /** Redraws every frame while either is switched on, so they stay put as the map is dragged */
+    function followMap() {
+        mapping = ui.showHotspots || ui.showRange;
+        drawMapExtras();
+        if (mapping) requestAnimationFrame(followMap);
+    }
+
     /** Outlines the target tile, or says which way to move the map to reach it */
     function showTarget() {
         if (!view) return;
@@ -3731,17 +3901,28 @@
         ['shipyard', 'Shipyard', 'Ship construction complete:'],
     ];
 
+    // Pop-ups that are not about station jobs: [key, label]
+    const OTHER_NOTICES = [
+        ['level', 'Skill level up'],
+        ['talent', 'New talent points'],
+    ];
+
     function filterNotices() {
+        const show = (node, kind) => {
+            const display = kind && ui.hiddenNotices.includes(kind) ? 'none' : '';
+            if (node.style.display !== display) node.style.display = display;
+        };
         for (const notice of document.querySelectorAll('.level-notice')) {
             const title = notice.querySelector('.level-notice-copy > span')?.textContent;
             const message = notice.querySelector('.level-notice-copy > strong')?.textContent ?? '';
             // A notice of a kind we do not recognise is always shown
-            const kind = JOB_NOTICES.find(([, , start]) =>
+            const job = JOB_NOTICES.find(([, , start]) =>
                 start ? title === 'Station Job Complete' && message.startsWith(start) : title === 'Tuning complete'
             )?.[0];
-            const display = kind && ui.hiddenNotices.includes(kind) ? 'none' : '';
-            if (notice.style.display !== display) notice.style.display = display;
+            show(notice, job ?? (title === 'Skill Level Up' ? 'level' : null));
         }
+        // The reminder by your name. The game's own marker on the button stays
+        for (const reminder of document.querySelectorAll('.talent-reminder')) show(reminder, 'talent');
     }
 
     // ---- A max button on the print and fabricate dialogs. It only fills the quantity box, when you press it
@@ -4082,6 +4263,7 @@
             showTileProfit();
             showMaxButton();
             filterNotices();
+            if (!mapping) followMap();
             showMining();
             closeSettledFlight();
             renderIfChanged();

@@ -16,6 +16,7 @@ production and what your asteroids hold, and helps plan mining, hauling and craf
 - **Profit:** what is worth making and selling, and whether to refine ore. Recipe tiles in a station's Printing and
   Fabricating pages show it too.
 - **Settings:** among other things, which finished station jobs pop up a notice.
+- **Map:** optional hotspot names and an outline of how far one flight can go.
 - **Ships:** the ships you own, where they are and what is fitted. The Craft tab can plan building one.
 - **Skills:** Captain XP to your target level, measured from your own flights, and a loop to fly.
 - While mining, it shows when mining will stop and why, and fill times on your cargo. While your drones are
