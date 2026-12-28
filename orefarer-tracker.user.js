@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Orefarer Tracker
 // @namespace    orefarer-tools
-// @version      1.9.0
+// @version      1.9.1
 // @description  Tracks your production jobs and asteroid deposits, and plans drone hauling. Sends nothing to the game. Optionally presses max in the refine dialog (off by default).
 // @author       Celasha and Claude, thank you to Bromancing_Llama, creator of the Orefarer Tools wiki and calculators
 // @license      CC-BY-NC-SA-4.0
@@ -21,7 +21,7 @@
 (function () {
     'use strict';
 
-    const VERSION = '1.9.0'; // Shown under Settings. Keep the same as @version above
+    const VERSION = '1.9.1'; // Shown under Settings. Keep the same as @version above
     const DATA_KEY = 'orefarerTracker.data';
     const UI_KEY = 'orefarerTracker.ui';
     const SERVICES = { refiners: 'Refine', '3d_printers': 'Print', factories: 'Fabricate' };
@@ -408,24 +408,57 @@
         };
     }
 
+    const storedItem = ({ materialId, itemId, kind, quality, amount }) => ({
+        id: materialId ?? itemId,
+        kind,
+        quality,
+        amount: Number(amount),
+    });
+
+    /** Moving things in or out of a station sends just its new storage list, not the whole station */
+    function readStoragePatch(operations) {
+        for (const { op, path, value } of operations) {
+            const field = path?.at(-1);
+            if (op !== 'set' || (field !== 'inventory' && field !== 'usedSlots')) continue;
+            let stationId = null;
+            if (path[0] === 'playerStations') stationId = path.at(-2) === 'origin' ? data.originId : path.at(-2);
+            else if (path[0] === 'station') stationId = data.dockedId;
+            const known = data.stations[stationId];
+            if (!known) continue;
+            if (field === 'usedSlots') {
+                if (known.slotVolume > 0 && Number.isFinite(value)) {
+                    known.room = Math.max(0, known.slotCapacity - value) * known.slotVolume;
+                    known.roomAt = serverNow();
+                }
+                continue;
+            }
+            // As with jobs, closing a panel may send an empty list. Believe one only if no slots are in use
+            const emptied = operations.some(
+                (other) => other.path?.join('/') === [...path.slice(0, -1), 'usedSlots'].join('/') && other.value === 0
+            );
+            if (!Array.isArray(value) || (!value.length && !emptied && stationId !== data.originId)) continue;
+            known.storage = value.map(storedItem);
+            known.storageAt = serverNow();
+        }
+    }
+
     /**
      * A station's own job list replaces what was saved for it, so collected jobs drop out.
      * An empty list with a non-zero jobCount only means the details were not sent.
      */
     function readStation(station, viewed = false) {
         const known = noteStation(station);
+        if (known && station.slotVolume > 0) {
+            // Kept for working out the room again when only the used slots change
+            Object.assign(known, { slotVolume: station.slotVolume, slotCapacity: station.slotCapacity });
+        }
         if (known && station.slotVolume > 0 && Number.isFinite(station.usedSlots)) {
             known.room = Math.max(0, station.slotCapacity - station.usedSlots) * station.slotVolume; // m³ in empty slots
             known.roomAt = serverNow();
         }
         if (known && Array.isArray(station.inventory)) {
             if (station.inventory.length || viewed || station.id === data.originId) {
-                known.storage = station.inventory.map(({ materialId, itemId, kind, quality, amount }) => ({
-                    id: materialId ?? itemId,
-                    kind,
-                    quality,
-                    amount: Number(amount),
-                }));
+                known.storage = station.inventory.map(storedItem);
                 known.storageAt = serverNow();
             }
         }
@@ -1126,6 +1159,7 @@
         if (Array.isArray(message.collectionPatch)) {
             readJobPatch(message.collectionPatch);
             readMarketPatch(message.collectionPatch);
+            readStoragePatch(message.collectionPatch);
         }
         return true;
     }
@@ -2750,7 +2784,7 @@
                     causes.push({
                         name: `Drones run out of ${words(mining.fuelType)}`,
                         stops: fuel / perSecond + holdAfter,
-                        detail: `about ${fuel.toFixed(1)} m³ left, then the hold fills`,
+                        detail: `about ${fuel.toFixed(1)} m³ left, used up in ${duration(fuel / perSecond)}, then the hold fills`,
                     });
                 }
                 if (station.room !== undefined) {
@@ -2794,9 +2828,13 @@
             lines.push(
                 outlook.nonstop
                     ? `∞ ${short} in ~${duration(first.stops)}`
-                    : `With drones: ${short.toLowerCase()} in ~${duration(first.stops)}`
+                    : `With drones: mining stops in ~${duration(first.stops)} (${(short === 'Runs out' ? 'asteroid' : short.replace(/ out$/, '')).toLowerCase()})`
             );
-            details.push(...outlook.causes.map((cause) => `${cause.name} in ~${duration(cause.stops)}: ${cause.detail}`));
+            details.push(
+                ...outlook.causes.map(
+                    (cause) => `${cause.name}: mining would stop in ~${duration(cause.stops)} (${cause.detail})`
+                )
+            );
         }
         // The game's figure does not count drones. Put back as soon as ours is not there to replace it
         const full = [...box.querySelectorAll(':scope > span:not([data-orefarer-note])')].find((span) =>
@@ -2844,7 +2882,7 @@
         if (!ui.collapsed) {
             lines.push(line(first.detail, 'muted'));
             for (const cause of rest) {
-                lines.push(line(`${cause.name} in ${duration(cause.stops)} (${cause.detail})`, 'muted'));
+                lines.push(line(`${cause.name}: mining would stop in ${duration(cause.stops)} (${cause.detail})`, 'muted'));
             }
             lines.push(...outlook.notes.map((note) => line(note, 'muted')));
             if (outlook.hauling) {
