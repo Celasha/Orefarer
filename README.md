@@ -12,6 +12,7 @@ production and what your asteroids hold, and helps plan mining, hauling and craf
 - **Craft:** materials, parts and total build time for an item. ⚙ Settings chooses whether market goods ready to
   collect or listed for sale count as yours.
 - **Inventory:** everything it has seen that is yours, where it is, and what it would sell for.
+- **Ships:** the ships you own, where they are and what is fitted. The Craft tab can plan building one.
 - **Skills:** Captain XP to your target level, measured from your own flights, and a loop to fly.
 - While mining, it shows when mining will stop and why, and fill times on your cargo. If your drones keep up, the
   game's mining box also shows when the asteroid runs out.
