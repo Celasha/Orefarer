@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Orefarer Tracker
 // @namespace    orefarer-tools
-// @version      1.12.0
+// @version      1.14.0
 // @description  Tracks your production jobs and asteroid deposits, and plans drone hauling. Sends nothing to the game. Optionally presses max in the refine dialog (off by default).
 // @author       Celasha and Claude, thank you to Bromancing_Llama, creator of the Orefarer Tools wiki and calculators
 // @license      CC-BY-NC-SA-4.0
@@ -21,7 +21,7 @@
 (function () {
     'use strict';
 
-    const VERSION = '1.12.0'; // Shown under Settings. Keep the same as @version above
+    const VERSION = '1.14.0'; // Shown under Settings. Keep the same as @version above
     const DATA_KEY = 'orefarerTracker.data';
     const UI_KEY = 'orefarerTracker.ui';
     const SERVICES = { refiners: 'Refine', '3d_printers': 'Print', factories: 'Fabricate' };
@@ -361,8 +361,12 @@
         profitFromStock: false,
         hiddenNotices: [], // Kinds of pop-up notice you have hidden
         hideTimeUntilFull: false, // Hide the game's own figure while drones keep up
-        showHotspots: false, // Name each hotspot on the game's map
-        showRange: false, // Circle how far one flight can go
+        showHotspots: true, // Name each hotspot on the game's map
+        showRange: true, // Outline how far one flight can go
+        showDestination: true, // Glow on the tile you are flying to
+        mapZoom: 6, // The Map tab: pixels for one tile, where it is centred (null follows your ship), and one material
+        mapCentre: null,
+        mapMaterial: '',
         lastTab: 'production', // Where the cogwheel goes back to
     });
     const openItems = new Set(); // Inventory rows showing where the item is
@@ -1870,6 +1874,312 @@
         }
     }
 
+    // ---------------------------------------------------------------- Map
+    // Our own overview, drawn from what the tracker has seen, so it can zoom out as far as you like. It asks the
+    // game for nothing.
+
+    const ORE_COLOURS = {
+        iron: '#d9775c', copper: '#e09a45', silicon: '#b8a98c', carbon: '#8a8f98', tin: '#a9c4d6',
+        titanium: '#8fd6d0', nickel: '#a8c686', silver: '#e8edf5', gold: '#f2d154', uranium: '#9be24a', water: '#57a8ff',
+    };
+    const MAP_ZOOM = { least: 0.4, most: 40, grid: 6 }; // Pixels for one tile. Grid lines from 'grid' up
+    let redrawMap = null; // Set while the Map tab is showing
+    let panning = false;
+    let mapPicked = null; // The tile last clicked on the Map tab
+
+    function shape(tag, attributes, title, text) {
+        const node = document.createElementNS('http://www.w3.org/2000/svg', tag);
+        for (const [key, value] of Object.entries(attributes)) node.setAttribute(key, value);
+        if (title) {
+            const tip = document.createElementNS('http://www.w3.org/2000/svg', 'title');
+            tip.textContent = title;
+            node.append(tip);
+        }
+        if (text) node.append(text);
+        return node;
+    }
+
+    /** What to draw for one asteroid: the chosen material if it has it, or its best one */
+    function asteroidMark(asteroid, material) {
+        const deposits = asteroid.deposits.filter(
+            (deposit) => deposit.mass >= MIN_MASS && (!material || deposit.material === material)
+        );
+        if (!deposits.length) return null;
+        const best = deposits.reduce((a, b) => (b.quality > a.quality ? b : a));
+        const lines = asteroid.deposits
+            .filter((deposit) => deposit.mass >= MIN_MASS)
+            .map((d) => `${words(d.material)} ${(d.quality * 100).toFixed(1)}%, ${Math.round(d.mass).toLocaleString()} m³`);
+        return {
+            colour: ORE_COLOURS[best.material] ?? '#c9a7ff',
+            quality: best.quality,
+            title: [`Asteroid (${asteroid.x}, ${asteroid.y})`, ...lines, `Seen ${duration(serverNow() - asteroid.seenAt)} ago`]
+                .join('\n'),
+        };
+    }
+
+    /** Everything the tracker knows about one tile, as lines of text */
+    function describeTile({ x, y }) {
+        const here = (point) => point.x === x && point.y === y;
+        const away = distanceTo({ x, y });
+        const lines = [`(${x}, ${y})${away === null ? '' : `, ${away.toFixed(1)} from you`}`];
+        for (const station of Object.values(data.stations).filter(here)) {
+            const services = (station.machines ?? []).map((machine) => SERVICES[machine] ?? words(machine));
+            lines.push(
+                `Station: ${station.name ?? 'name not seen'}` +
+                    (services.length ? ` · ${services.join(', ')}` : '') +
+                    (station.specialty ? ` (${words(station.specialty)})` : '')
+            );
+        }
+        for (const spot of (data.hotspots ?? []).filter(here)) lines.push(`${words(spot.materialId)} hotspot`);
+        const asteroid = Object.values(data.asteroids).find(here);
+        for (const deposit of (asteroid?.deposits ?? []).filter((d) => d.mass >= MIN_MASS)) {
+            lines.push(
+                `${words(deposit.material)}: ${(deposit.quality * 100).toFixed(1)}%, ` +
+                    `${Math.round(deposit.mass).toLocaleString()} m³`
+            );
+        }
+        if (asteroid) lines.push(`Asteroid seen ${duration(serverNow() - asteroid.seenAt)} ago`);
+        if (lines.length === 1) lines.push('Nothing the tracker has seen here.');
+        return lines;
+    }
+
+    function mapContent() {
+        const ship = () => shipNow() ?? data.mining?.home ?? { x: 0, y: 0 };
+        const width = Math.max(300, (view.body.clientWidth || 500) - 4);
+        const height = Math.max(260, (ui.height ?? 420) - 90);
+        const picture = shape('svg', { width, height });
+        picture.style.cssText = 'display:block;background:#0e1116;border:1px solid #2b313b;cursor:grab;touch-action:none';
+        let zoom = Math.min(MAP_ZOOM.most, Math.max(MAP_ZOOM.least, ui.mapZoom));
+        let centre = ui.mapCentre ?? ship();
+        const picked = element('div', { className: 'card' });
+        const showPicked = () => {
+            picked.hidden = !mapPicked;
+            if (mapPicked) picked.replaceChildren(...describeTile(mapPicked).map((text) => element('div', { textContent: text })));
+        };
+
+        // Map y runs up, screen y down
+        const draw = () => {
+            const [w, h] = [width / zoom, height / zoom];
+            picture.setAttribute('viewBox', `${centre.x - w / 2} ${-centre.y - h / 2} ${w} ${h}`);
+            const px = (pixels) => pixels / zoom; // A size on screen, in tiles
+            const near = (p) => Math.abs(p.x - centre.x) < w / 2 + 5 && Math.abs(p.y - centre.y) < h / 2 + 5;
+            const marks = [];
+
+            if (zoom >= MAP_ZOOM.grid) {
+                // Tiles are centred on whole numbers, so their sides are half way between
+                const [left, right] = [centre.x - w / 2, centre.x + w / 2];
+                const [top, bottom] = [-centre.y - h / 2, -centre.y + h / 2];
+                let lines = '';
+                for (let x = Math.ceil(left - 0.5) + 0.5; x <= right; x++) lines += `M${x} ${top}V${bottom}`;
+                for (let y = Math.ceil(top - 0.5) + 0.5; y <= bottom; y++) lines += `M${left} ${y}H${right}`;
+                marks.push(
+                    shape('path', {
+                        d: lines, fill: 'none', stroke: '#232a34', 'stroke-width': '1',
+                        'vector-effect': 'non-scaling-stroke', 'data-grid': '',
+                    })
+                );
+            }
+            if (data.position) {
+                const from = ship();
+                marks.push(
+                    shape('path', {
+                        d: reachOutline(from, FLIGHT_LIMIT[data.mining?.shipTier] ?? 50),
+                        transform: `translate(${from.x} ${-from.y})`,
+                        fill: 'none',
+                        stroke: '#6fc3ff',
+                        'stroke-width': '1',
+                        'stroke-dasharray': '6 4',
+                        'vector-effect': 'non-scaling-stroke',
+                    })
+                );
+            }
+            for (const asteroid of Object.values(data.asteroids).filter(near)) {
+                const mark = asteroidMark(asteroid, ui.mapMaterial);
+                if (!mark) continue;
+                marks.push(
+                    shape('circle', {
+                        cx: asteroid.x,
+                        cy: -asteroid.y,
+                        r: px(Math.max(2, Math.min(6, zoom * 0.4))),
+                        fill: mark.colour,
+                        // For one material, the richer the deposit the more solid the dot
+                        'fill-opacity': ui.mapMaterial ? 0.25 + 0.75 * mark.quality : 0.9,
+                    }, mark.title)
+                );
+            }
+            for (const station of Object.values(data.stations)) {
+                if (station.x === undefined || !near(station)) continue;
+                const side = px(7);
+                marks.push(
+                    shape('rect', {
+                        x: station.x - side / 2,
+                        y: -station.y - side / 2,
+                        width: side,
+                        height: side,
+                        fill: 'none',
+                        stroke: '#f0f3f7',
+                        'stroke-width': '1.5',
+                        'vector-effect': 'non-scaling-stroke',
+                        'pointer-events': 'all',
+                    }, `${station.name ?? 'Station'} (${station.x}, ${station.y})`)
+                );
+            }
+            for (const spot of (data.hotspots ?? []).filter(near)) {
+                if (ui.mapMaterial && spot.materialId !== ui.mapMaterial) continue;
+                const colour = ORE_COLOURS[spot.materialId] ?? '#c9a7ff';
+                marks.push(
+                    shape('circle', {
+                        cx: spot.x,
+                        cy: -spot.y,
+                        r: px(10),
+                        fill: colour,
+                        'fill-opacity': 0.18,
+                        stroke: colour,
+                        'stroke-width': '1',
+                        'vector-effect': 'non-scaling-stroke',
+                    }, `${words(spot.materialId)} hotspot (${spot.x}, ${spot.y})`),
+                    shape(
+                        'text',
+                        { x: spot.x, y: -spot.y - px(12), fill: colour, 'font-size': px(10), 'text-anchor': 'middle' },
+                        null,
+                        words(spot.materialId)
+                    )
+                );
+            }
+            const to = destination();
+            if (to) {
+                marks.push(
+                    shape('circle', {
+                        cx: to.x, cy: -to.y, r: px(8), fill: 'none', stroke: '#7dffc4', 'stroke-width': '2',
+                        'vector-effect': 'non-scaling-stroke', 'pointer-events': 'all',
+                    }, `Flying to (${to.x}, ${to.y})`)
+                );
+            }
+            if (data.position) {
+                const at = ship();
+                marks.push(
+                    shape('circle', {
+                        cx: at.x, cy: -at.y, r: px(5), fill: '#ffd54a', stroke: '#000', 'stroke-width': '1',
+                        'vector-effect': 'non-scaling-stroke',
+                    }, `Your ship (${+at.x.toFixed(1)}, ${+at.y.toFixed(1)})`)
+                );
+            }
+            if (mapPicked) {
+                marks.push(
+                    shape('rect', {
+                        x: mapPicked.x - px(8), y: -mapPicked.y - px(8), width: px(16), height: px(16),
+                        fill: 'none', stroke: '#ffd54a', 'stroke-width': '2', 'vector-effect': 'non-scaling-stroke',
+                    })
+                );
+            }
+            picture.replaceChildren(...marks);
+        };
+
+        /** The thing drawn closest to a click, if it is within a few pixels, or else the tile clicked */
+        const pickedAt = (at) => {
+            const things = [...Object.values(data.stations), ...(data.hotspots ?? []), ...Object.values(data.asteroids)];
+            let best = null;
+            for (const thing of things) {
+                const pixels = Math.hypot(thing.x - at.x, thing.y - at.y) * zoom;
+                if (pixels <= 9 && (!best || pixels < best.pixels)) best = { pixels, x: thing.x, y: thing.y };
+            }
+            return best ? { x: best.x, y: best.y } : { x: Math.round(at.x), y: Math.round(at.y) };
+        };
+
+        /** The tile under a pointer event */
+        const tileAt = (event) => {
+            const box = picture.getBoundingClientRect();
+            return {
+                x: centre.x + (event.clientX - box.left - box.width / 2) / zoom,
+                y: centre.y - (event.clientY - box.top - box.height / 2) / zoom,
+            };
+        };
+        const remember = () => {
+            Object.assign(ui, { mapZoom: zoom, mapCentre: centre });
+            save(UI_KEY, ui);
+        };
+        const zoomBy = (factor, at = centre) => {
+            const next = Math.min(MAP_ZOOM.most, Math.max(MAP_ZOOM.least, zoom * factor));
+            // Keeps the spot under the pointer where it is
+            centre = { x: at.x + ((centre.x - at.x) * zoom) / next, y: at.y + ((centre.y - at.y) * zoom) / next };
+            zoom = next;
+            remember();
+            draw();
+        };
+        picture.addEventListener('wheel', (event) => {
+            event.preventDefault();
+            event.stopPropagation();
+            zoomBy(Math.exp(-event.deltaY * 0.002), tileAt(event));
+        });
+        picture.addEventListener('pointerdown', (down) => {
+            if (down.button !== 0) return;
+            down.preventDefault();
+            panning = true;
+            const start = { x: down.clientX, y: down.clientY, centre };
+            let moved = false;
+            const move = (event) => {
+                const [dx, dy] = [event.clientX - start.x, event.clientY - start.y];
+                if (!moved && Math.hypot(dx, dy) < 5) return;
+                moved = true;
+                centre = { x: start.centre.x - dx / zoom, y: start.centre.y + dy / zoom };
+                draw();
+            };
+            const up = (event) => {
+                window.removeEventListener('pointermove', move);
+                window.removeEventListener('pointerup', up);
+                panning = false;
+                if (moved) return remember();
+                // A click picks what is there: described below, and outlined on the game's map
+                const tile = pickedAt(tileAt(event));
+                mapPicked = mapPicked?.x === tile.x && mapPicked?.y === tile.y ? null : tile;
+                setTarget(mapPicked);
+                showPicked();
+                draw();
+            };
+            window.addEventListener('pointermove', move);
+            window.addEventListener('pointerup', up);
+        });
+
+        const press = (textContent, title, onClick) => {
+            const node = element('button', { type: 'button', textContent, title });
+            node.addEventListener('click', onClick);
+            return node;
+        };
+        const material = element(
+            'select',
+            { title: 'Show only asteroids and hotspots with one material' },
+            [['', 'All materials'], ...Object.keys(ORE_COLOURS).map((id) => [id, words(id)])].map(([value, textContent]) =>
+                element('option', { value, textContent })
+            )
+        );
+        material.value = ui.mapMaterial;
+        material.addEventListener('change', () => setUi({ mapMaterial: material.value }));
+
+        redrawMap = () => {
+            if (ui.mapCentre === null) centre = ship();
+            draw();
+        };
+        draw();
+        showPicked();
+        return [
+            element('div', { className: 'build' }, [
+                press('+', 'Zoom in', () => zoomBy(1.5)),
+                press('−', 'Zoom out', () => zoomBy(1 / 1.5)),
+                press('My ship', 'Centre on your ship, and keep following it', () => setUi({ mapCentre: null })),
+                material,
+            ]),
+            picture,
+            picked,
+            element('div', {
+                className: 'muted small',
+                textContent: 'Yellow: you · green ring: destination · square: station · large circle: hotspot · dot: asteroid',
+                title:
+                    'Scroll to zoom, drag to move, click to see what is there and outline it on the game map. A dot takes the colour of ' +
+                    'its best material. The dashed line is how far one flight reaches. Only what the tracker has seen is drawn.',
+            }),
+        ];
+    }
+
     // ---------------------------------------------------------------- Panel
 
     const STYLE = `
@@ -2045,6 +2355,11 @@
                 'showHotspots',
                 'Name the hotspots',
                 'Writes the material on each hotspot the game has sent, over the map.'
+            ),
+            setting(
+                'showDestination',
+                'Glow on where you are flying to',
+                'A soft pulse on your destination while you are in flight, at any zoom and whatever tile is selected.'
             ),
             setting(
                 'showRange',
@@ -3373,7 +3688,7 @@
     // The game's map sits in layer 0 and its windows in 40 and up, so layer 10 is over the map and under them
 
     const FLIGHT_LIMIT = { 1: 50, 2: 75, 3: 100, 4: 100 }; // Longest single flight by ship tier, as the game has it
-    let overlay = null; // { frame, range, edge, labels }
+    let overlay = null; // { frame, range, edge, labels, goal }
 
     /** The bottom edge was gathered column by column, each as right then left. Walk the columns backwards */
     const reversedPairs = (points) =>
@@ -3413,6 +3728,22 @@
         };
     }
 
+    /** The tile you are flying to, or null once you have arrived */
+    const destination = () => {
+        const route = data.mining?.route;
+        return route && route.arrivesAt > serverNow() ? route.to : null;
+    };
+
+    const GLOW = `
+        .goal { position: absolute; box-sizing: border-box; border: 2px solid #7dffc4; border-radius: 4px;
+            animation: orefarer-glow 2s ease-in-out infinite; }
+        @keyframes orefarer-glow {
+            0%, 100% { box-shadow: 0 0 4px 1px #7dffc455, inset 0 0 4px #7dffc433; opacity: .65; }
+            50% { box-shadow: 0 0 14px 5px #7dffc499, inset 0 0 12px #7dffc466; opacity: 1; }
+        }
+        @media (prefers-reduced-motion: reduce) { .goal { animation: none; box-shadow: 0 0 8px 3px #7dffc477; } }
+    `;
+
     function mapOverlay() {
         if (overlay) return overlay;
         const host = element('div');
@@ -3437,22 +3768,24 @@
         }
         range.append(edge);
         const labels = node('position:absolute;inset:0');
-        frame.append(range, labels);
+        const goal = element('div', { className: 'goal' });
+        frame.append(range, goal, labels);
         host.setAttribute('data-orefarer-map', '');
-        host.attachShadow({ mode: 'open' }).append(frame);
+        host.attachShadow({ mode: 'open' }).append(element('style', { textContent: GLOW }), frame);
         document.body.appendChild(host);
-        overlay = { frame, range, edge, labels };
+        overlay = { frame, range, edge, labels, goal };
         return overlay;
     }
 
     function drawMapExtras() {
-        const map = (ui.showHotspots || ui.showRange) && mapView();
+        const to = ui.showDestination ? destination() : null;
+        const map = (ui.showHotspots || ui.showRange || to) && mapView();
         if (!map) {
             if (overlay) overlay.frame.hidden = true;
             if (overlay) overlay.frame.style.display = 'none';
             return;
         }
-        const { frame, range, edge, labels } = mapOverlay();
+        const { frame, range, edge, labels, goal } = mapOverlay();
         const { box, center, offset, size, scale } = map;
         Object.assign(frame.style, {
             display: '',
@@ -3483,6 +3816,19 @@
             edge.setAttribute('transform', `translate(${x} ${y}) scale(${size * scale})`);
         }
 
+        goal.style.display = to ? '' : 'none';
+        if (to) {
+            const { x, y } = spot(to);
+            // Never smaller than this, so it can still be picked out when zoomed far out
+            const side = Math.max(size * scale, 16);
+            Object.assign(goal.style, {
+                left: `${x - side / 2}px`,
+                top: `${y - side / 2}px`,
+                width: `${side}px`,
+                height: `${side}px`,
+            });
+        }
+
         const shown = (ui.showHotspots ? (data.hotspots ?? []) : [])
             .map((hotspot) => ({ ...spot(hotspot), name: words(hotspot.materialId) }))
             .filter(({ x, y }) => x > -40 && x < box.width + 40 && y > -20 && y < box.height + 20);
@@ -3505,7 +3851,7 @@
 
     /** Redraws every frame while either is switched on, so they stay put as the map is dragged */
     function followMap() {
-        mapping = ui.showHotspots || ui.showRange;
+        mapping = ui.showHotspots || ui.showRange || (ui.showDestination && Boolean(destination()));
         drawMapExtras();
         if (mapping) requestAnimationFrame(followMap);
     }
@@ -3733,7 +4079,8 @@
         view.grip.hidden = ui.collapsed;
         applySize();
         view.body.hidden = ui.collapsed;
-        const content = { production: productionContent, asteroids: asteroidContent, stations: stationContent, drones: droneContent, craft: craftContent, skills: skillsContent, log: logContent, settings: settingsContent, inventory: inventoryContent, ships: shipsContent, profit: profitContent };
+        const content = { production: productionContent, asteroids: asteroidContent, stations: stationContent, drones: droneContent, craft: craftContent, skills: skillsContent, log: logContent, settings: settingsContent, inventory: inventoryContent, ships: shipsContent, profit: profitContent, map: mapContent };
+        redrawMap = null;
         view.body.replaceChildren(...(content[ui.tab] ?? productionContent)());
         const { host } = view;
         if (!host.shadowRoot?.activeElement) host.removeAttribute('role');
@@ -3742,6 +4089,7 @@
 
     /** Rebuilding on every message would interrupt scrolling and clicks, so only do it on a real change */
     function renderIfChanged() {
+        if (panning) return; // Rebuilding would drop the drag on the Map tab
         // Rebuilding would close the list while you are choosing from it
         if (view?.host.shadowRoot?.activeElement?.hasAttribute?.('data-picker')) return;
         // Only what the open tab shows, so that mining updates do not take focus from the drone inputs.
@@ -3763,6 +4111,13 @@
                 Object.values(data.stations).map((station) => station.name),
             ],
             profit: [data.prices, Object.values(data.stations).map((station) => station.storage)],
+            map: [
+                data.hotspots,
+                Object.keys(data.asteroids).length,
+                Object.keys(data.stations).length,
+                data.position && [Math.round(data.position.x), Math.round(data.position.y)],
+                data.mining?.route?.arrivesAt,
+            ],
             skills: [
                 data.skills,
                 data.flights?.length,
@@ -4146,6 +4501,7 @@
         const droneTab = button('Drones', () => setUi({ tab: 'drones', collapsed: false }));
         const shipTab = button('Ships', () => setUi({ tab: 'ships', collapsed: false }));
         const logTab = button('Craft log', () => setUi({ tab: 'log', collapsed: false }));
+        const mapTab = button('Map', () => setUi({ tab: 'map', collapsed: false }));
         const profitTab = button('Profit', () => setUi({ tab: 'profit', collapsed: false }));
         const inventoryTab = button('Inventory', () => setUi({ tab: 'inventory', collapsed: false }));
         const skillTab = button('Skills', () => setUi({ tab: 'skills', collapsed: false }));
@@ -4219,6 +4575,7 @@
         const nav = element('div', { className: 'nav' }, [
             productionTab,
             asteroidTab,
+            mapTab,
             stationTab,
             droneTab,
             craftTab,
@@ -4250,7 +4607,7 @@
         }
         document.body.appendChild(host);
 
-        view = { tabs: { production: productionTab, asteroids: asteroidTab, stations: stationTab, drones: droneTab, craft: craftTab, skills: skillTab, settings: settingsTab, inventory: inventoryTab, ships: shipTab, log: logTab, profit: profitTab }, panel, grip, toggle, main, filters, stationFilters, inventoryFilters, profitFilters, body, targetBar, targetText, outline, miningBar, host };
+        view = { tabs: { production: productionTab, asteroids: asteroidTab, stations: stationTab, drones: droneTab, craft: craftTab, skills: skillTab, settings: settingsTab, inventory: inventoryTab, ships: shipTab, log: logTab, profit: profitTab, map: mapTab }, panel, grip, toggle, main, filters, stationFilters, inventoryFilters, profitFilters, body, targetBar, targetText, outline, miningBar, host };
         place(panel);
         makeMovable(panel, bar);
         makeResizable(panel, body, grip);
@@ -4264,6 +4621,7 @@
             showMaxButton();
             filterNotices();
             if (!mapping) followMap();
+            if (!panning && !ui.collapsed && destination()) redrawMap?.();
             showMining();
             closeSettledFlight();
             renderIfChanged();
