@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Orefarer Tracker
 // @namespace    orefarer-tools
-// @version      1.9.1
+// @version      1.10.0
 // @description  Tracks your production jobs and asteroid deposits, and plans drone hauling. Sends nothing to the game. Optionally presses max in the refine dialog (off by default).
 // @author       Celasha and Claude, thank you to Bromancing_Llama, creator of the Orefarer Tools wiki and calculators
 // @license      CC-BY-NC-SA-4.0
@@ -21,7 +21,7 @@
 (function () {
     'use strict';
 
-    const VERSION = '1.9.1'; // Shown under Settings. Keep the same as @version above
+    const VERSION = '1.10.0'; // Shown under Settings. Keep the same as @version above
     const DATA_KEY = 'orefarerTracker.data';
     const UI_KEY = 'orefarerTracker.ui';
     const SERVICES = { refiners: 'Refine', '3d_printers': 'Print', factories: 'Fabricate' };
@@ -2802,6 +2802,47 @@
         return { material, causes, notes, station: hauling ? station : null, hauling, carrying: hauling && !blocked, share: Math.min(1, haul / rate), nonstop: hauling && haul >= rate && !blocked };
     }
 
+    const taskStarts = new Map(); // "task|progress" -> when that progress was first on screen
+
+    /** Puts the time left beside a daily task for the ore you are mining now, in the game's own task list */
+    function showTaskTimes() {
+        const rows = document.querySelectorAll('.daily-task-list li');
+        if (!rows.length) {
+            taskStarts.clear(); // Start again from what the list says when it is next opened
+            return;
+        }
+        const mining = data.mining;
+        const material = mining?.material;
+        const rate = material && !mining.paused && !(mining.lasersMining > 1) ? miningRate(material) : null;
+        const outlook = rate ? miningOutlook() : null;
+        for (const row of rows) {
+            const objective = row.querySelector('.daily-task-objective');
+            if (!objective) continue;
+            const title = objective.firstChild?.textContent ?? '';
+            const ore = /^Mine [\d,.]+ m³ of (.+) ore$/.exec(title)?.[1];
+            const [done, target] = (row.querySelector('.daily-task-progress')?.textContent ?? '')
+                .split('/')
+                .map((part) => Number(part.replace(/,/g, '')));
+            let text = '';
+            if (rate && ore?.toLowerCase() === words(material).toLowerCase() && target > done) {
+                const key = `${title}|${done}`;
+                if (!taskStarts.has(key)) taskStarts.set(key, serverNow());
+                const left = Math.max(0, (target - done) / rate - (serverNow() - taskStarts.get(key)));
+                const first = outlook?.causes[0];
+                text =
+                    first && first.stops < left
+                        ? ` · mining stops first, in ~${duration(first.stops)}`
+                        : ` · ~${duration(left)}`;
+            }
+            note(
+                objective,
+                text,
+                "Estimated by the tracker: the time to mine the rest at your laser's rate. ~ means about.",
+                'cursor:help;opacity:.75'
+            );
+        }
+    }
+
     /** Adds to the game's own mining box what it leaves out: drones carrying ore off while you mine */
     function showNonstop(outlook) {
         const box = document.querySelector('aside[aria-label="Mining"] .hud-details');
@@ -3562,6 +3603,7 @@
         setInterval(() => {
             timers.forEach((refresh) => refresh());
             showFillTimes();
+            showTaskTimes();
             showMining();
             closeSettledFlight();
             renderIfChanged();
