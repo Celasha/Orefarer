@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Orefarer Tracker
 // @namespace    orefarer-tools
-// @version      1.7.1
+// @version      1.7.2
 // @description  Tracks your production jobs and asteroid deposits, and plans drone hauling. Sends nothing to the game. Optionally presses max in the refine dialog (off by default).
 // @author       Celasha and Claude, thank you to Bromancing_Llama, creator of the Orefarer Tools wiki and calculators
 // @license      CC-BY-NC-SA-4.0
@@ -65,6 +65,7 @@
         cargo_expansion_t2: ["f",43200,{"hull_panel":20.0,"titanium_brace":20.0,"composite_panel":10.0,"actuator":10.0}],
         cargo_expansion_t3: ["f",259200,{"hull_panel":30.0,"titanium_steel_frame":30.0,"titanium_brace":30.0,"composite_panel":15.0,"actuator":15.0}],
         cargo_expansion_t4: ["f",345600,{"silicarb_casing":50.0,"titanium_steel_frame":50.0,"precision_servo":40.0,"wiring_bundle":20.0}],
+        celebration_drone: ["p",300,{"iron":2.0,"copper":1.0,"silicon":1.0}],
         ceramic_liner: ["p",300,{"silicon":3.0,"carbon":2.0}],
         chemical_fuel_cartridge: ["p",330,{"fuel":10.0,"carbon":1.0}],
         circuit_board: ["p",180,{"silicon":2.0,"copper":1.0}],

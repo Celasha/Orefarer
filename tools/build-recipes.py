@@ -67,6 +67,15 @@ core = re.search(r'id:"power_core",name:"Power Core",durationSeconds:(\d+),input
 add('f', 'power_core', table(core[2]), int(core[1]))
 
 
+# The First Light event's drone, printed only while the event runs
+drone = re.search(
+    r'id:"celebration_drone",name:"Celebration Drone",durationSeconds:(\d+),[^\[\]]*'
+    r'inputs:\["iron","copper","silicon"\]\.map\(e=>\(\{itemId:e,kind:"refined",amount:e==="iron"\?(\d+):(\d+)\}\)\)',
+    bundle,
+)
+if drone:
+    add('p', 'celebration_drone', {'iron': float(drone[2]), 'copper': float(drone[3]), 'silicon': float(drone[3])}, int(drone[1]))
+
 # Design packages, built from one table per family
 def tiers(name):
     start = re.search(rf'[ ,;]{name}=\{{(?=[1-4]:\{{)', bundle).end()
