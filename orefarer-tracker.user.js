@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Orefarer Tracker
 // @namespace    orefarer-tools
-// @version      1.7.0
+// @version      1.7.1
 // @description  Tracks your production jobs and asteroid deposits, and plans drone hauling. Sends nothing to the game. Optionally presses max in the refine dialog (off by default).
 // @author       Celasha and Claude, thank you to Bromancing_Llama, creator of the Orefarer Tools wiki and calculators
 // @license      CC-BY-NC-SA-4.0
@@ -2499,9 +2499,14 @@
         const held = sameOre.reduce((sum, slot) => sum + slot.amount, 0);
         const running = enabled.filter((drone) => {
             const spec = DRONES[drone.itemId];
+            // Waiting for a load is normal. Any other wait means it is not carrying, wherever it is
+            if (drone.waitReason && drone.waitReason !== 'cargo') {
+                notes.push(`A drone is not leaving: ${words(drone.waitReason)}`);
+                return false;
+            }
             if (drone.state !== 'docked') return true;
             if (drone.waitReason !== 'cargo') {
-                notes.push(`A drone is not leaving: ${words(drone.waitReason ?? 'unknown reason')}`);
+                notes.push('A drone is not leaving: unknown reason');
             } else if (distance !== null && 2 * distance * spec.burn * droneFuel > spec.tank) {
                 notes.push('A drone cannot make this round trip on one tank');
             } else if (held + holdFree < spec.cargo * droneCapacity) {
@@ -2525,6 +2530,7 @@
         const overflow = hauling && haul < rate ? holdFree / (rate - haul) : null;
 
         const causes = [];
+        let blocked = false; // Storage full or out of fuel, so enabled drones are not carrying any more
         const asteroid = Object.values(data.asteroids).find((entry) => entry.id && entry.id === mining.asteroidId);
         const deposit = asteroid?.deposits.find((entry) => entry.material.replace(/ /g, '_') === material);
         if (deposit) {
@@ -2559,6 +2565,7 @@
                 const tanks = running.reduce((sum, drone) => sum + (drone.fuel ?? 0), 0);
                 const fuel = Math.max(0, stationFuel - perSecond * elapsed) + shipFuel + tanks;
                 if (perSecond > 0) {
+                    blocked ||= fuel <= 0;
                     causes.push({
                         name: `Drones run out of ${words(mining.fuelType)}`,
                         stops: fuel / perSecond + holdAfter,
@@ -2567,6 +2574,7 @@
                 }
                 if (station.room !== undefined) {
                     const room = Math.max(0, station.room - Math.min(haul, rate) * elapsed);
+                    blocked ||= room <= 0;
                     causes.push({
                         name: `${station.name ?? 'Station'} storage full`,
                         stops: room / Math.min(haul, rate) + holdAfter,
@@ -2576,7 +2584,7 @@
             }
         }
         causes.sort((a, b) => a.stops - b.stops);
-        return { material, causes, notes, station: hauling ? station : null, hauling, nonstop: hauling && haul >= rate };
+        return { material, causes, notes, station: hauling ? station : null, hauling, nonstop: hauling && haul >= rate && !blocked };
     }
 
     /** Adds to the game's own mining box when drones carry ore off as fast as it is mined */
