@@ -16,9 +16,13 @@ production and what your asteroids hold, and helps plan mining, hauling and craf
 - **Craft log:** the same for everything you have added, counting your stock once. ⚙ Settings chooses whether market goods ready to
   collect or listed for sale count as yours.
 - **Inventory:** everything it has seen that is yours, where it is, and what it would sell for.
+- **Market:** the game's product list shows how many of each you have at the station you are at and in your cargo.
 - **Profit:** what is worth making and selling, and whether to refine ore. Recipe tiles in a station's Printing and
-  Fabricating pages show it too.
-- **Settings:** among other things, which finished station jobs pop up a notice.
+  Fabricating pages show it too, with the time it takes to make one.
+  Anything nobody is bidding on is marked "no bids", and quantities at the best price show for items whose order
+  book you have opened.
+- **Settings:** among other things, asking prices or buy orders for every credit figure, and which finished station jobs
+  pop up a notice.
 - **Map:** a glow on where you are flying, hotspot names and an outline of how far one flight can go.
 - **Ships:** the ships you own, where they are and what is fitted. The Craft tab can plan building one.
 - **Skills:** Captain XP to your target level, measured from your own flights, and where to fly next to cross the most new space.

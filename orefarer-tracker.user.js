@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Orefarer Tracker
 // @namespace    orefarer-tools
-// @version      1.16.0
+// @version      1.17.0
 // @description  Tracks your production jobs and asteroid deposits, and plans drone hauling. Sends nothing to the game. Optionally presses max in the refine dialog (off by default).
 // @author       Celasha and Claude, thank you to Bromancing_Llama, creator of the Orefarer Tools wiki and calculators
 // @license      CC-BY-NC-SA-4.0
@@ -21,7 +21,7 @@
 (function () {
     'use strict';
 
-    const VERSION = '1.16.0'; // Shown under Settings. Keep the same as @version above
+    const VERSION = '1.17.0'; // Shown under Settings. Keep the same as @version above
     const DATA_KEY = 'orefarerTracker.data';
     const UI_KEY = 'orefarerTracker.ui';
     const SERVICES = { refiners: 'Refine', '3d_printers': 'Print', factories: 'Fabricate' };
@@ -496,10 +496,65 @@
     const listing = (order) => marketItem(order, order.remaining ?? order.quantity);
     const delivery = (entry) => marketItem(entry, entry.quantity ?? entry.amount);
 
+    // The order book of the item you have open comes as one entry for each price, which is the only place quantities
+    // are sent. It is remembered by item, for showing how much the best price is good for.
+    const isLevel = (order) => String(order?.id).startsWith('level:');
+    const level = ({ side, price, remaining, quantity }) => [side, price, remaining ?? quantity];
+
+    function readBook(market) {
+        const product = market.bookProduct;
+        if (!product?.itemId || !Array.isArray(market.orders)) return;
+        const own = market.orders.filter(
+            (order) => isLevel(order) && order.kind === product.kind && order.itemId === product.itemId
+        );
+        data.books ??= {};
+        data.books[`${product.kind}:${product.itemId}`] = {
+            at: serverNow(),
+            levels: Object.fromEntries(own.map((order) => [order.id, level(order)])),
+        };
+    }
+
+    /** A change to one price of a book already seen */
+    function patchBook(op, id, value) {
+        const [, kind, itemId] = String(id).split(':');
+        const book = data.books?.[`${kind}:${itemId}`];
+        if (!book) return;
+        if (op === 'set') book.levels[id] = level(value);
+        else delete book.levels[id];
+        book.at = serverNow();
+    }
+
+    /** How many the best price is good for, if its book has been seen and still agrees with that price */
+    function topOrder(key, side) {
+        const book = data.books?.[key];
+        const price = priceOf(key, side);
+        if (!book || price === null) return null;
+        const orders = Object.values(book.levels).filter((entry) => entry[0] === side);
+        const prices = orders.map((entry) => entry[1]);
+        if (!prices.length || (side === 'buy' ? Math.max(...prices) : Math.min(...prices)) !== price) return null;
+        const quantity = orders.filter((entry) => entry[1] === price).reduce((sum, entry) => sum + entry[2], 0);
+        return { quantity, age: serverNow() - book.at };
+    }
+
+    /** "×12" after a price, or "×?" until that item's book has been opened */
+    function orderSize(key, side) {
+        const top = topOrder(key, side);
+        const word = side === 'buy' ? 'bid for' : 'asked for';
+        return element('span', {
+            className: 'explained muted',
+            textContent: top ? `×${amount(top.quantity)}` : '×?',
+            title: top
+                ? `${amount(top.quantity)} ${word} at this price, as of ${duration(top.age)} ago.`
+                : 'How many at this price is not known. Open this item in the game\'s market to see it; if you have, the ' +
+                  'best price has changed since.',
+        });
+    }
+
     /** What a station's market holds for you: goods listed for sale, and goods waiting to be collected */
     function readMarket(known, market) {
         if (Array.isArray(market.orders)) known.listed = market.orders.filter(isListing).map(listing);
         if (Array.isArray(market.deliveries)) known.ready = market.deliveries.map(delivery);
+        readBook(market);
         known.marketAt = serverNow();
     }
 
@@ -513,6 +568,12 @@
             if (!Array.isArray(path) || path.at(-3) !== 'market') continue;
             const list = path.at(-2);
             if (list !== 'orders' && list !== 'deliveries') continue;
+            // Closing the panel empties the list; that does not mean the orders have gone
+            const closing = op === 'remove' && emptied.has(path.slice(0, -1).join('/'));
+            if (list === 'orders' && (op === 'set' || op === 'remove') && !closing && isLevel({ id: path.at(-1) })) {
+                patchBook(op, path.at(-1), value);
+                continue;
+            }
             let stationId = null;
             if (path[0] === 'playerStations') stationId = path.at(-4) === 'origin' ? data.originId : path.at(-4);
             else if (path[0] === 'station') stationId = data.dockedId;
@@ -1738,6 +1799,10 @@
     // ---------------------------------------------------------------- Profit
 
     const priceOf = (key, side) => data.prices?.[key]?.[side] ?? null;
+    const noBids = (key) => priceOf(key, 'buy') === null;
+    const NO_BIDS =
+        'No bids: nobody has a buy order for it, so you could not sell it now. An asking price on its own may only be ' +
+        'a player using the market as storage.';
 
     /** The refined materials it takes to make something from nothing, and the seconds of every job on the way */
     function breakdown(id, speeds, count = 1, into = { materials: {}, seconds: 0 }) {
@@ -1797,15 +1862,41 @@
     function profitDetails(id, worth) {
         const lines = Object.entries(worth.materials).map(([material, needed]) => `${amount(needed)} ${words(material)}`);
         const parts = [`Materials: ${lines.join(', ')}`];
-        if (worth.revenue === null) parts.push(`No ${sideName()} seen for ${words(id)}.`);
-        else parts.push(`Sells for ${credits(worth.revenue)} at the ${sideName()}.`);
+        if (worth.revenue === null) {
+            // With no bids at all, that line below says it
+            if (!noBids(`printed:${id}`)) parts.push(`No ${sideName()} seen for ${words(id)}.`);
+        } else {
+            const top = topOrder(`printed:${id}`, ui.profitAt);
+            const size = top ? `, for ${amount(top.quantity)} of them` : '';
+            parts.push(`Sells for ${credits(worth.revenue)} at the ${sideName()}${size}.`);
+        }
         if (worth.missing.length) parts.push(`No ${sideName()} seen for ${worth.missing.join(', ')}.`);
         else parts.push(`Materials would fetch ${credits(worth.cost)} at the same kind of price.`);
         if (worth.profit !== null) {
             parts.push(`${signed(worth.profit)} credits, ${signed(worth.hour)} per hour of ${duration(worth.seconds)}.`);
         }
+        if (noBids(`printed:${id}`)) parts.push(NO_BIDS);
         parts.push('Before fees' + (HULLS[id] ? ' and the blueprint.' : '.'));
         return parts.join('\n');
+    }
+
+    /** Asking prices or buy orders, for every figure in credits. The same choice on the Profit tab and in Settings */
+    function priceChoice() {
+        const side = element(
+            'select',
+            {
+                title:
+                    'Which price profit, materials and drone fuel are valued at, everywhere the tracker shows credits. ' +
+                    'The Inventory tab shows both.',
+            },
+            [
+                ['sell', 'At asking prices'],
+                ['buy', 'At buy orders (sell now)'],
+            ].map(([value, textContent]) => element('option', { value, textContent }))
+        );
+        side.value = ui.profitAt;
+        side.addEventListener('change', () => setUi({ profitAt: side.value }));
+        return side;
     }
 
     function profitContent() {
@@ -1847,16 +1938,7 @@
                     : element('span', { textContent: format(value), className: value < 0 ? 'loss' : '' }),
             ]);
 
-        const side = element(
-            'select',
-            { title: 'Which price the item and its materials are valued at' },
-            [
-                ['sell', 'At asking prices'],
-                ['buy', 'At buy orders (sell now)'],
-            ].map(([value, textContent]) => element('option', { value, textContent }))
-        );
-        side.value = ui.profitAt;
-        side.addEventListener('change', () => setUi({ profitAt: side.value }));
+        const side = priceChoice();
         const stockOnly = element('input', { type: 'checkbox', checked: ui.profitFromStock });
         stockOnly.addEventListener('change', () => setUi({ profitFromStock: stockOnly.checked }));
 
@@ -1878,7 +1960,13 @@
                         }),
                     ]),
                     cell(entry.cost),
-                    cell(entry.revenue),
+                    element('td', { className: 'number' }, [
+                        element('span', { textContent: `${credits(entry.revenue)} ` }),
+                        orderSize(`printed:${entry.id}`, ui.profitAt),
+                        noBids(`printed:${entry.id}`)
+                            ? element('span', { className: 'explained muted', textContent: ' no bids', title: NO_BIDS })
+                            : '',
+                    ]),
                     cell(entry.profit, signed),
                     cell(entry.hour, signed),
                 ])
@@ -1892,7 +1980,15 @@
             const refined = priceOf(`refined:${ore}`, ui.profitAt);
             if (raw === null || refined === null) return [];
             const better = refined > raw ? 'Refine' : refined < raw ? 'Sell raw' : 'Either';
-            return [row([words(ore), raw.toLocaleString(), refined.toLocaleString(), better])];
+            const shown = (kind, price) =>
+                element('span', {}, [
+                    `${price.toLocaleString()} `,
+                    orderSize(`${kind}:${ore}`, ui.profitAt),
+                    noBids(`${kind}:${ore}`)
+                        ? element('span', { className: 'explained muted', textContent: ' no bids', title: NO_BIDS })
+                        : '',
+                ]);
+            return [row([words(ore), shown('raw', raw), shown('refined', refined), better])];
         });
 
         return [
@@ -1940,8 +2036,21 @@
             const known = worth && worth.profit !== null;
             note(
                 tile.querySelector('.cargo-slot-details') ?? tile,
-                worth ? (known ? `${signed(worth.profit)} C` : 'no price') : '',
-                worth ? `Tracker estimate.\n${profitDetails(id, worth)}` : '',
+                // Then how long it takes to make, without a trailing "0s" as tiles are narrow
+                worth
+                    ? [
+                          // "no bids" already says why there is no figure
+                          known ? `${signed(worth.profit)} C` : noBids(`printed:${id}`) ? '' : 'no price',
+                          duration(worth.seconds).replace(/ 0s$/, ''),
+                          noBids(`printed:${id}`) ? 'no bids' : '',
+                      ]
+                          .filter(Boolean)
+                          .join(' · ')
+                    : '',
+                worth
+                    ? `Tracker estimate.\n${profitDetails(id, worth)}\nThe time is for making one with your talents, ` +
+                      'including any parts it needs.'
+                    : '',
                 `font-size:11px;color:${!known ? '#8b95a5' : worth.profit < 0 ? '#e58b8b' : '#86d993'}`
             );
             const added = tile.querySelector('[data-orefarer-note]');
@@ -1971,7 +2080,8 @@
             const price = key ? priceOf(key, ui.profitAt) : null;
             const count = Number(needed.replace(/,/g, ''));
             const text = price === null ? ' @ no price' : ` @ ${price.toLocaleString()} = ${short(price * count)}`;
-            note(line, text, '', 'opacity:.75;white-space:nowrap');
+            const unbid = price !== null && noBids(key) ? ' (no bids)' : '';
+            note(line, text + unbid, '', 'opacity:.75;white-space:nowrap');
         }
     }
 
@@ -1989,8 +2099,13 @@
             );
             const profit = worth.profit === null ? null : worth.profit - (fee || 0);
             const lines = [`Tracker, at ${sideName()}s:`];
-            if (worth.revenue === null) lines.push(`No price for ${words(id)}`);
-            else lines.push(`Sells for ${credits(worth.revenue)} C`);
+            const unbid = noBids(`printed:${id}`);
+            if (worth.revenue === null) lines.push(`${unbid ? 'No bids' : 'No price'} for ${words(id)}`);
+            else {
+                const top = topOrder(`printed:${id}`, ui.profitAt);
+                lines.push(`Sells for ${credits(worth.revenue)} C` + (top ? ` (${amount(top.quantity)} at that price)` : ''));
+            }
+            if (unbid && worth.revenue !== null) lines.push('No bids: an asking price alone may not be real');
             if (worth.missing.length) lines.push(`No price for ${worth.missing.join(', ')}`);
             else lines.push(`Materials worth ${credits(worth.cost)} C`);
             if (profit !== null) lines.push(`Profit after fee: ${signed(profit)} C`);
@@ -1998,6 +2113,57 @@
             note(card, lines.join('\n'), '', 'display:block;white-space:pre-line;margin-top:4px');
             const added = card.querySelector(':scope > [data-orefarer-note]');
             if (added) added.style.color = colour;
+        }
+    }
+
+    // ---- How many you have, on the market's list of products
+
+    /** The station your ship is at, or null out in space */
+    function stationHere() {
+        if (!data.position || destination()) return null;
+        return Object.values(data.stations).find((s) => s.x === data.position.x && s.y === data.position.y) ?? null;
+    }
+
+    function showMarketStock() {
+        const rows = document.querySelectorAll('.market-quote-product');
+        if (!rows.length) return;
+        // Ores and refined materials share their names, so the list's category says which is meant
+        const category = document.querySelector('[aria-label="Filter product categories"]')?.value;
+        const wanted = { Ores: 'raw', 'Refined materials': 'refined' }[category];
+        const matches = (kind) => (wanted ? kind === wanted : kind !== 'raw' && kind !== 'refined');
+        const count = (list) => {
+            const totals = new Map();
+            for (const { id, kind, amount } of list) {
+                if (!id || !matches(kind)) continue;
+                const name = words(id).toLowerCase();
+                totals.set(name, (totals.get(name) ?? 0) + amount);
+            }
+            return totals;
+        };
+        const station = stationHere();
+        const stored = count(station?.storage ?? []);
+        const carried = count((data.mining?.slots ?? []).map((slot) => ({ ...slot, id: slot.itemId })));
+        for (const row of rows) {
+            // The game's own name, without "· OWNED" or anything we added
+            const name = row.querySelector('span:not([data-orefarer-note])')?.childNodes[0]?.textContent.trim();
+            const here = stored.get(name?.toLowerCase()) ?? 0;
+            const aboard = carried.get(name?.toLowerCase()) ?? 0;
+            const where = [
+                here ? `${amount(here)} at ${station.name ?? 'this station'}` : '',
+                aboard ? `${amount(aboard)} in your ship's cargo` : '',
+            ].filter(Boolean);
+            const has = here + aboard > 0;
+            // Under the name, as beside it squeezes the name into a few letters a line
+            Object.assign(row.style, { flexDirection: has ? 'column' : '', alignItems: has ? 'flex-start' : '', gap: has ? '0' : '' });
+            // The count says more than the game's "· OWNED"
+            const owned = row.querySelector('small');
+            if (owned) owned.style.display = has ? 'none' : '';
+            note(
+                row,
+                has ? `have ${amount(here + aboard)}` : '',
+                `Yours, counted by the tracker: ${where.join(', ')}. Station storage is as last seen.`,
+                'font-size:11px;opacity:.65;white-space:nowrap;cursor:help'
+            );
         }
     }
 
@@ -2469,7 +2635,10 @@
             box.addEventListener('change', () => setUi({ [key]: box.checked }));
             return element('div', {}, [element('label', { title: explanation }, [box, ` ${label}`])]);
         };
+        const prices = priceChoice();
         return [
+            element('h4', { textContent: 'Prices' }),
+            element('label', { title: prices.title }, ['Value things ', prices]),
             element('h4', { textContent: 'Craft tab: what counts as yours' }),
             setting(
                 'countReady',
@@ -2972,14 +3141,14 @@
         // Drones that keep up only fly as often as the digging needs
         const fuel = burn * (share < 1 ? 1 : Math.min(1, rate / hauling(drones, station.distance))) * seconds;
         const name = words(data.mining.fuelType);
-        const price = data.prices?.[`refined:${data.mining.fuelType}`]?.sell ?? null;
+        const price = priceOf(`refined:${data.mining.fuelType}`, ui.profitAt);
         const cost = price === null ? '' : `, about ${credits(fuel * price)} C`;
         return mark(
             `${Math.round(share * 100)}% · ${fuel.toFixed(1)} m³ fuel${cost}`,
             `Share of what you mine that they carry, and the ${name} they burn while you mine. ` +
                 (price === null
-                    ? `No asking price seen for ${name}. Open the market in the game.`
-                    : `${name} at ${price.toLocaleString()} C per m³, the last asking price seen.`)
+                    ? `No ${sideName()} seen for ${name}. Open the market in the game.`
+                    : `${name} at ${price.toLocaleString()} C per m³, the last ${sideName()} seen.`)
         );
     }
 
@@ -4188,20 +4357,20 @@
             // What the drones cost to run, against what they bring in
             const { fuelPerHour, delivered, quality, material } = outlook;
             const fuel = data.mining.fuelType;
-            const price = data.prices?.[`refined:${fuel}`]?.sell ?? null;
+            const price = priceOf(`refined:${fuel}`, ui.profitAt);
             const cost = price === null ? '' : `, about ${credits(fuelPerHour * price)} C/h`;
             lines.push(`Drone fuel: ${fuelPerHour.toFixed(1)} m³/h${cost}`);
             details.push(
                 '',
                 price === null
-                    ? `No asking price seen for ${words(fuel)}. Open the market in the game.`
-                    : `${words(fuel)} at ${price.toLocaleString()} C per m³, the asking price ${duration(serverNow() - data.pricesAt)} ago.`
+                    ? `No ${sideName()} seen for ${words(fuel)}. Open the market in the game.`
+                    : `${words(fuel)} at ${price.toLocaleString()} C per m³, the ${sideName()} ${duration(serverNow() - data.pricesAt)} ago.`
             );
             // Ore sells by what it refines into, so both are counted that way
             const refined = delivered * (quality ?? 0);
-            const value = data.prices?.[`refined:${material}`]?.sell ?? null;
+            const value = priceOf(`refined:${material}`, ui.profitAt);
             if (refined > 0) {
-                const worth = value === null ? '' : `, about ${credits(refined * value)} C at the asking price`;
+                const worth = value === null ? '' : `, about ${credits(refined * value)} C at the ${sideName()}`;
                 details.push(`Drones deliver ore for ${refined.toFixed(1)} m³ of ${words(material)} an hour${worth}.`);
             }
         }
@@ -4219,8 +4388,8 @@
             );
             if (extra > 0) {
                 const fuelUsed = (fuelPerHour * stops) / 3600;
-                const value = data.prices?.[`refined:${material}`]?.sell ?? null;
-                const cost = data.prices?.[`refined:${data.mining.fuelType}`]?.sell ?? null;
+                const value = priceOf(`refined:${material}`, ui.profitAt);
+                const cost = priceOf(`refined:${data.mining.fuelType}`, ui.profitAt);
                 const gain =
                     value !== null && quality > 0
                         ? `${credits(extra * quality * value)} C`
@@ -4769,7 +4938,7 @@
                 data.mining?.flying,
                 Object.values(data.stations).map((station) => station.name),
             ],
-            profit: [data.prices, Object.values(data.stations).map((station) => station.storage)],
+            profit: [data.prices, data.books, Object.values(data.stations).map((station) => station.storage)],
             map: [
                 data.hotspots,
                 Object.keys(data.asteroids).length,
@@ -5143,7 +5312,10 @@
         new MutationObserver(showMaxButton).observe(document.body, { childList: true, subtree: true });
         new MutationObserver(filterNotices).observe(document.body, { childList: true, subtree: true });
         // As soon as a card opens, or changes to another recipe
-        new MutationObserver(showHoverProfit).observe(document.body, {
+        new MutationObserver(() => {
+            showHoverProfit();
+            showMarketStock();
+        }).observe(document.body, {
             childList: true,
             subtree: true,
             characterData: true,
@@ -5277,6 +5449,7 @@
             showFillTimes();
             showTaskTimes();
             showTileProfit();
+            showMarketStock();
             showMaxButton();
             filterNotices();
             if (!mapping) followMap();
