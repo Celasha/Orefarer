@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Orefarer Tracker
 // @namespace    orefarer-tools
-// @version      1.18.0
+// @version      1.19.0
 // @description  Tracks your production jobs and asteroid deposits, and plans drone hauling. Sends nothing to the game. Optionally presses max in the refine dialog (off by default).
 // @author       Celasha and Claude, thank you to Bromancing_Llama, creator of the Orefarer Tools wiki and calculators
 // @license      CC-BY-NC-SA-4.0
@@ -21,7 +21,7 @@
 (function () {
     'use strict';
 
-    const VERSION = '1.18.0'; // Shown under Settings. Keep the same as @version above
+    const VERSION = '1.19.0'; // Shown under Settings. Keep the same as @version above
     const DATA_KEY = 'orefarerTracker.data';
     const UI_KEY = 'orefarerTracker.ui';
     const SERVICES = { refiners: 'Refine', '3d_printers': 'Print', factories: 'Fabricate' };
@@ -418,6 +418,7 @@
             kind: job.kind,
             itemId: job.itemId ?? job.materialId,
             amount: job.outputAmount,
+            input: job.inputAmount ?? null, // Ore put into a refine job
             completesAt: job.completesAt ?? null,
         };
     }
@@ -785,8 +786,61 @@
             lasersMining: self.mining?.orders?.length ?? 1,
             home: self.home ? { x: self.home.x, y: self.home.y } : null,
         };
+        trackRun();
         trackFlight(self);
     }
+
+    // ---------------------------------------------------------------- How much you have mined on this spot
+    // The game keeps no running total, so it is your laser's rate over the time spent mining.
+
+    let watched = false; // Whether this page has already seen what you were doing
+
+    function trackRun() {
+        const { material, asteroidId, paused, lasersMining } = data.mining;
+        const rate = material && !(lasersMining > 1) ? miningRate(material) : null;
+        const now = serverNow();
+        if (!(rate > 0)) {
+            data.run = null;
+        } else if (data.run?.key !== `${asteroidId}:${material}`) {
+            // Seen to start, or found already under way
+            data.run = { key: `${asteroidId}:${material}`, mined: 0, seconds: 0, at: now, paused, whole: watched };
+        } else {
+            const run = data.run;
+            // Mining never resumes by itself, so if it is still going it has not stopped since it was last seen. If it
+            // has stopped while the game was closed, there is no telling when
+            if (!run.paused && (watched || !paused)) {
+                run.seconds += Math.max(0, now - run.at);
+                run.mined += rate * Math.max(0, now - run.at);
+            } else if (!run.paused) {
+                run.whole = false;
+            }
+            Object.assign(run, { at: now, paused });
+        }
+        watched = true;
+    }
+
+    /** m³ of ore dug on this spot and the seconds it took, or null if you are not mining */
+    function minedSoFar() {
+        const run = data.run;
+        const material = data.mining?.material;
+        const rate = material ? miningRate(material) : null;
+        if (!run || !(rate > 0)) return null;
+        const extra = run.paused ? 0 : Math.max(0, serverNow() - run.at);
+        const asteroid = Object.values(data.asteroids).find((entry) => entry.id === data.mining.asteroidId);
+        const quality = asteroid?.deposits.find((deposit) => deposit.material.replace(/ /g, '_') === material)?.quality;
+        const ore = run.mined + rate * extra;
+        return { ore, refined: quality > 0 ? ore * quality : null, seconds: run.seconds + extra, whole: run.whole };
+    }
+
+    function minedText({ ore, refined, seconds, whole }) {
+        const made = refined === null ? '' : ` → ${Math.round(refined).toLocaleString()} m³ refined`;
+        return `${whole ? '~' : 'at least '}${Math.round(ore).toLocaleString()} m³ ore${made} · ${duration(seconds)}`;
+    }
+
+    const MINED_SO_FAR =
+        'Reckoned from your laser\'s rate and how long you have been mining this spot, counting what drones have carried ' +
+        'off and leaving out time paused. "At least" means mining was already under way when the tracker began watching, ' +
+        'or stopped while it was not.';
 
     // ---------------------------------------------------------------- Captain XP from flying
     // The server decides how much XP a flight gives, so it is measured: the XP before and after each flight.
@@ -2753,6 +2807,7 @@
     const NOW_GROUPS = [
         ['needs', 'Needs you', 'Something has stopped, or will within the hour.'],
         ['collect', 'Ready to collect', 'Finished and waiting for you.'],
+        ['underway', 'Under way', 'Queued already. Nothing to do until it finishes.'],
         ['could', 'Could be doing', 'Nothing is wrong: machines with no work, and daily tasks still open.'],
     ];
 
@@ -2840,9 +2895,14 @@
         if (data.daily?.resetsAt > now) {
             for (const task of data.daily.tasks) {
                 if (!(task.progress < task.target)) continue;
+                const what = `Daily: ${taskText(task)} (${+Number(task.progress).toFixed(1)}/${task.target})`;
+                const refine = () =>
+                    refineTask(words(task.materialId), task.target - task.progress, null, null);
+                const state = task.type === 'refine' && task.materialId ? refine().state : null;
                 items.push({
-                    group: 'could',
-                    what: `Daily: ${taskText(task)} (${+Number(task.progress).toFixed(1)}/${task.target})`,
+                    group: state === 'collect' ? 'collect' : state === 'queued' ? 'underway' : 'could',
+                    what,
+                    live: state ? () => refine().text : null,
                 });
             }
         }
@@ -2862,9 +2922,13 @@
                     ? element('span', {}, [item.station?.name ? `${item.station.name} ` : '', coordinates(point)])
                     : '';
                 return row([
-                    item.title
-                        ? element('span', { className: 'explained', textContent: item.what, title: item.title })
-                        : item.what,
+                    item.live
+                        ? timed('span', (node) => {
+                              node.textContent = item.what + item.live();
+                          })
+                        : item.title
+                          ? element('span', { className: 'explained', textContent: item.what, title: item.title })
+                          : item.what,
                     where,
                     distance > 0 ? duration(travel(data.position, point).seconds) : distance === 0 ? 'here' : '',
                     item.seen ? ageCell(item.seen) : '',
@@ -2884,16 +2948,6 @@
             );
         }
         return content.length ? content : [element('p', { textContent: 'Nothing needs you.' })];
-    }
-
-    /** The tab says how many things are stopped or waiting */
-    function showNowCount() {
-        if (!view) return;
-        const count = nowItems().filter((item) => item.group !== 'could').length;
-        const button = view.tabs.now;
-        const text = count ? `Now (${count})` : 'Now';
-        if (button.textContent !== text) button.textContent = text;
-        button.title = count ? `${count} thing${count > 1 ? 's' : ''} stopped or ready to collect` : 'What wants doing';
     }
 
     function productionContent() {
@@ -3667,6 +3721,14 @@
                           )
                         : 'Enough mined',
                     total: countdown(),
+                    mined: (() => {
+                        const node = timed('span', (span) => {
+                            const so = minedSoFar();
+                            span.textContent = so ? minedText(so) : '—';
+                        });
+                        node.title = MINED_SO_FAR;
+                        return node;
+                    })(),
                     fly: 'here',
                     mine: countdown(),
                     quality: `${(ore.quality * 100).toFixed(1)}%`,
@@ -3769,6 +3831,7 @@
 
     const CARD_ROWS = [
         ['get', 'You get'],
+        ['mined', 'Mined so far'],
         ['total', 'Time here'],
         ['all', 'Time for all'],
         ['fly', 'Flying'],
@@ -3788,7 +3851,8 @@
                 card.note ? mark(` ${card.note.toLowerCase()}`, card.why, 'muted') : '',
             ])
         );
-        const body = CARD_ROWS.map(([key, label]) =>
+        // A row no spot has anything for is left out
+        const body = CARD_ROWS.filter(([key]) => cards.some((card) => card[key] !== undefined)).map(([key, label]) =>
             element(
                 'tr',
                 { className: key === 'get' || key === 'all' ? 'lead' : '' },
@@ -4474,6 +4538,162 @@
 
     const taskStarts = new Map(); // "task|progress" -> when that progress was first on screen
 
+    /** Raw ore of a material that is yours, by where it is */
+    function oreHeld(material) {
+        const places = [];
+        const add = (place, list, id) => {
+            const total = (list ?? [])
+                .filter((item) => item[id] === material && item.kind === 'raw')
+                .reduce((sum, item) => sum + item.amount, 0);
+            if (total > 0) places.push({ place, total });
+        };
+        add("in your ship's cargo", data.mining?.slots, 'itemId');
+        for (const station of Object.values(data.stations)) add(`at ${station.name ?? 'a station'}`, station.storage, 'id');
+        return { total: places.reduce((sum, entry) => sum + entry.total, 0), places };
+    }
+
+    /**
+     * Beside a refine task: ✓ once enough is queued or held, or else the time to mine what is still missing.
+     * @returns {{text: string, title: string, ready: boolean}}
+     */
+    function refineTask(name, need, rate, outlook) {
+        const material = name.toLowerCase() === 'ice' ? 'water' : name.toLowerCase().replace(/ /g, '_');
+        const { total, places } = oreHeld(material);
+        // Soonest first; a job with no time yet goes last
+        const running = Object.values(data.jobs)
+            .filter((job) => job.kind === 'refine' && job.itemId === material)
+            .sort((a, b) => (a.completesAt ?? Infinity) - (b.completesAt ?? Infinity));
+        let queued = 0;
+        let covering = null; // The job that, once done, brings what is queued up to what the task still wants
+        for (const job of running) {
+            queued += Number(job.input) || 0;
+            if (queued >= need) {
+                covering = job;
+                break;
+            }
+        }
+        if (covering) {
+            const left = covering.completesAt === null ? null : covering.completesAt - serverNow();
+            const when = left === null ? 'queued' : left > 0 ? `queued, collect in ${duration(left)}` : 'collect it now';
+            return {
+                text: ` ✓ ${when}`,
+                state: left !== null && left <= 0 ? 'collect' : 'queued',
+                title:
+                    `Your refine jobs of ${words(material)} hold the ${amount(need)} m³ of ore the task still wants. ` +
+                    'It counts once you collect the output. Estimated by the tracker.',
+                ready: true,
+            };
+        }
+        // A job noted before input amounts were kept, so how much of the task it covers is not known
+        if (running.some((job) => !job.input)) {
+            return {
+                text: ' · refining queued, open the station to check the amount',
+                state: 'queued',
+                title:
+                    `You have a refine job of ${words(material)}, but the tracker has not seen how much ore went into it. ` +
+                    "Open that station's panel.",
+                ready: false,
+            };
+        }
+        const short = Math.max(0, need - queued - total);
+        const held = places.map((entry) => `${amount(entry.total)} ${entry.place}`).join(', ') || 'none seen';
+        const lines = [
+            `Still to refine: ${amount(need)} m³ of ${name} ore. You have ${held}.`,
+            short > 0
+                ? `So mine ${amount(short)} m³ more, then queue the refining job and collect the output.`
+                : 'That is enough: queue it, then collect the output.',
+            ...(queued > 0 ? [`${amount(queued)} m³ is already in your refine jobs.`] : []),
+            'Station storage is as the tracker last saw it. Estimated by the tracker.',
+        ];
+        if (!(short > 0)) return { text: ' ✓ queue it', title: lines.join('\n'), ready: true };
+        // How long the rest would take with your laser for it, whether or not you are mining it now
+        const own = ownRate(material);
+        let text = ` · mine ${amount(short)} more ore` + (own ? ` (~${duration(short / own)})` : '');
+        if (rate && data.mining.material === material) {
+            const left = stillToDig(`refine|${need}|${queued}`, short) / rate;
+            const first = outlook?.causes[0];
+            text =
+                first && first.stops < left
+                    ? ` · mining stops first, in ~${duration(first.stops)}`
+                    : ` · enough ore in ~${duration(left)}`;
+        }
+        return { text, title: lines.join('\n'), ready: false };
+    }
+
+    /** The quality of the deposit you are mining, or null */
+    function minedQuality() {
+        const material = data.mining?.material;
+        const asteroid = Object.values(data.asteroids).find((entry) => entry.id === data.mining?.asteroidId);
+        return asteroid?.deposits.find((deposit) => deposit.material.replace(/ /g, '_') === material)?.quality ?? null;
+    }
+
+    const oreStarts = new Map(); // Spot and task -> what was missing, and what you had mined, when first worked out
+
+    /**
+     * Ore still to dig for a task, counting down with "Mined here". What you hold is only read at the start: it moves
+     * to stations as your drones carry it, and those are seen only now and then.
+     */
+    function stillToDig(key, ore) {
+        const run = minedSoFar();
+        if (!run) return ore;
+        const full = `${data.run.key}|${key}`;
+        if (!oreStarts.has(full)) oreStarts.set(full, { ore, mined: run.ore });
+        const start = oreStarts.get(full);
+        return Math.max(0, start.ore - (run.ore - start.mined));
+    }
+
+    /**
+     * A task to sell ore, which counts by yield: ore times its quality. What you already hold counts.
+     * @returns {{text: string, title: string, ready: boolean, ore: ?number}} ore is what is left to dig here
+     */
+    function sellTask(name, need, rate) {
+        const material = name.toLowerCase() === 'ice' ? 'water' : name.toLowerCase().replace(/ /g, '_');
+        const lists = [data.mining?.slots, ...Object.values(data.stations).map((station) => station.storage)];
+        const held = lists
+            .flatMap((list) => list ?? [])
+            .filter((item) => (item.itemId ?? item.id) === material && item.kind === 'raw')
+            .reduce((sum, item) => sum + item.amount * (item.quality ?? 0), 0);
+        const short = Math.max(0, need - held);
+        const quality = data.mining?.material === material ? minedQuality() : null;
+        const ore = quality > 0 ? stillToDig(`sell|${need}`, short / quality) : null;
+        const lines = [
+            `This task counts yield: ore times its quality. ${amount(need)} m³ is still wanted, and the ore you hold ` +
+                `would yield ${amount(held)} m³.`,
+            ...(ore > 0 ? [`At ${(quality * 100).toFixed(1)}% here, that is about ${Math.ceil(ore)} m³ more ore.`] : []),
+            'Station storage is as the tracker last saw it. Estimated by the tracker.',
+        ];
+        const title = lines.join('\n');
+        if (!(short > 0) || (ore !== null && !(ore > 0))) return { text: ' ✓ enough ore to sell', title, ready: true, ore: 0 };
+        const text =
+            ore === null
+                ? ` · mine ${amount(short)} m³ of yield`
+                : ` · mine ${Math.ceil(ore)} m³ more ore` + (rate ? ` (~${duration(ore / rate)})` : '');
+        return { text, title, ready: false, ore };
+    }
+
+    /** For the mining box: how much more of this ore each open daily task wants */
+    function taskGoals() {
+        const material = data.mining?.material;
+        const rate = material && !data.mining.paused ? miningRate(material) : null;
+        if (!(rate > 0) || !(data.daily?.resetsAt > serverNow())) return [];
+        return data.daily.tasks.flatMap((task) => {
+            if (task.materialId !== material || !(task.progress < task.target)) return [];
+            const left = task.target - task.progress;
+            let ore = null;
+            if (task.type === 'mine') ore = stillToDig(`mine|${left}`, left);
+            else if (task.type === 'sell_ore') ore = sellTask(words(material), left, rate).ore;
+            else if (task.type === 'refine') {
+                const queued = Object.values(data.jobs)
+                    .filter((job) => job.kind === 'refine' && job.itemId === material)
+                    .reduce((sum, job) => sum + (Number(job.input) || 0), 0);
+                ore = stillToDig(`refine|${left}|${queued}`, Math.max(0, left - queued - oreHeld(material).total));
+            }
+            if (ore === null) return [];
+            const label = { mine: 'Mine task', sell_ore: 'Sell task', refine: 'Refine task' }[task.type];
+            return [[label, ore > 0 ? `${Math.ceil(ore)} m³ more ore · ~${duration(ore / rate)}` : '✓ enough ore']];
+        });
+    }
+
     /** Puts the time left beside a daily task for the ore you are mining now, in the game's own task list */
     function showTaskTimes() {
         const rows = document.querySelectorAll('.daily-task-list li');
@@ -4493,6 +4713,22 @@
             const [done, target] = (row.querySelector('.daily-task-progress')?.textContent ?? '')
                 .split('/')
                 .map((part) => Number(part.replace(/,/g, '')));
+            const refine = /^Refine [\d,.]+ m³ of (.+?)(?: ore)? and collect/.exec(title)?.[1];
+            if (refine && target > done) {
+                const { text, title: detail, ready } = refineTask(refine, target - done, rate, outlook);
+                note(objective, text, detail, 'cursor:help');
+                const added = objective.querySelector(':scope > [data-orefarer-note]');
+                if (added) Object.assign(added.style, { color: ready ? '#6fdc8c' : '', opacity: ready ? '' : '.75' });
+                continue;
+            }
+            const selling = /^Post sell orders for [\d,.]+ m³ of (.+?) ore yield/.exec(title)?.[1];
+            if (selling && target > done) {
+                const { text, title: detail, ready } = sellTask(selling, target - done, rate);
+                note(objective, text, detail, 'cursor:help');
+                const added = objective.querySelector(':scope > [data-orefarer-note]');
+                if (added) Object.assign(added.style, { color: ready ? '#6fdc8c' : '', opacity: ready ? '' : '.75' });
+                continue;
+            }
             let text = '';
             if (rate && ore?.toLowerCase() === words(material).toLowerCase() && target > done) {
                 const key = `${title}|${done}`;
@@ -4538,8 +4774,11 @@
                     : 'Runs out';
             lines.push(
                 outlook.nonstop
-                    ? `∞ ${short} in ~${duration(first.stops)}`
-                    : `With drones: mining stops in ~${duration(first.stops)} (${(short === 'Runs out' ? 'asteroid' : short.replace(/ out$/, '')).toLowerCase()})`
+                    ? [`∞ ${short}`, `in ~${duration(first.stops)}`]
+                    : [
+                          'Mining stops',
+                          `in ~${duration(first.stops)} (${(short === 'Runs out' ? 'asteroid' : short.replace(/ out$/, '')).toLowerCase()})`,
+                      ]
             );
             details.push(
                 ...outlook.causes.map(
@@ -4553,7 +4792,7 @@
             const fuel = data.mining.fuelType;
             const price = priceOf(`refined:${fuel}`, ui.profitAt);
             const cost = price === null ? '' : `, about ${credits(fuelPerHour * price)} C/h`;
-            lines.push(`Drone fuel: ${fuelPerHour.toFixed(1)} m³/h${cost}`);
+            lines.push(['Drone fuel', `${fuelPerHour.toFixed(1)} m³/h${cost}`]);
             details.push(
                 '',
                 price === null
@@ -4602,19 +4841,19 @@
             full.style.display = 'none';
             full.setAttribute('data-orefarer-hidden', '');
         }
-        note(
+        const mined = minedSoFar();
+        figures(
             box,
-            lines.join('\n'),
+            [...(mined ? [['Mined here', minedText(mined)]] : []), ...taskGoals(), ...lines],
             [
+                ...(mined ? [MINED_SO_FAR, ''] : []),
                 ...details,
                 '',
                 outlook?.nonstop
                     ? '∞ = nonstop: your drones carry ore away as fast as you mine it. ~ means about, at the current rates.'
                     : `Your drones carry about ${Math.floor((outlook?.share ?? 0) * 100)}% of what you mine. ~ means about, at the current rates.`,
                 "The game's own time until full does not count drones. Estimated by the tracker.",
-            ].join('\n'),
-            // Its own row. The box ignores the mouse except on buttons, so the tooltip needs it switched back on
-            'flex-basis:100%;white-space:pre;pointer-events:auto;cursor:help'
+            ].join('\n')
         );
     }
 
@@ -5467,6 +5706,36 @@
     // ---------------------------------------------------------------- Time to fill, on the ship's cargo tiles
     // Adds text to the Inventory screen. Amounts are read from the tiles, so the times match what they show.
 
+    /** Our rows in the game's mining box, as labels and figures in two columns. With no rows, takes them away */
+    function figures(parent, rows, title) {
+        let node = parent.querySelector(':scope > [data-orefarer-note]');
+        if (!rows.length) {
+            node?.remove();
+            return;
+        }
+        if (!node) {
+            node = parent.appendChild(element('div'));
+            node.setAttribute('data-orefarer-note', '');
+            // Its own row. The box ignores the mouse except on buttons, so the tooltip needs it switched back on
+            node.style.cssText =
+                'flex-basis:100%;display:grid;grid-template-columns:max-content 1fr;gap:2px 14px;margin:4px 0;' +
+                'padding:6px 10px;border:1px solid #39414f;border-radius:4px;pointer-events:auto;cursor:help';
+        }
+        // Rebuilt only on a change, so that the tooltip is not lost while you read it
+        const key = JSON.stringify(rows);
+        if (node.dataset.orefarerRows !== key) {
+            node.dataset.orefarerRows = key;
+            node.replaceChildren(
+                ...rows.flatMap(([label, value]) => {
+                    const name = element('span', { textContent: label });
+                    name.style.opacity = '.6';
+                    return [name, element('span', { textContent: value })];
+                })
+            );
+        }
+        if (node.title !== title) node.title = title;
+    }
+
     /** Adds, updates or (with no text) removes a note of ours inside a game element */
     function note(parent, text, title, style) {
         let node = parent.querySelector(':scope > [data-orefarer-note]');
@@ -5635,6 +5904,7 @@
         const mapTab = button('Map', () => setUi({ tab: 'map', collapsed: false }));
         const profitTab = button('Profit', () => setUi({ tab: 'profit', collapsed: false }));
         const nowTab = button('Now', () => setUi({ tab: 'now', collapsed: false }));
+        nowTab.title = 'What wants doing';
         const inventoryTab = button('Inventory', () => setUi({ tab: 'inventory', collapsed: false }));
         const skillTab = button('Skills', () => setUi({ tab: 'skills', collapsed: false }));
         // A second press goes back to the tab you were on
@@ -5759,7 +6029,6 @@
             if (!panning && !ui.collapsed && destination()) redrawMap?.();
             showMining();
             showLaserWarning();
-            showNowCount();
             closeSettledFlight();
             renderIfChanged();
         }, 1000);

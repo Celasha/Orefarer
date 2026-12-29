@@ -29,7 +29,8 @@ production and what your asteroids hold, and helps plan mining, hauling and craf
 - **Skills:** Captain XP to your target level, measured from your own flights, and where to fly next to cross the most new space.
 - While mining, it shows when mining will stop and why, and fill times on your cargo. While your drones are
   carrying, the game's mining box also shows what will stop you first. Daily tasks for
-  the ore you are mining show how long they will take.
+  the ore you are mining show how long they will take, and refine and ore-selling tasks show how much more you need. The mining box also estimates how much you have mined on
+  this spot.
 
 ## Install
 
