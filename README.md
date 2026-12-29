@@ -10,7 +10,9 @@ production and what your asteroids hold, and helps plan mining, hauling and craf
 - **Map:** an overview of what you have seen, which zooms out further than the game.
 - **Stations:** services and storage.
 - **Drones:** how far out drones can haul nonstop.
-- **Craft:** materials, parts and total build time for an item you search for.
+- **Craft:** materials, parts and total build time for an item you search for, and where to mine what you are short of,
+  counting your lasers, drones, hold and slingshots.
+- **Laser warning:** when you set off for something your fitted laser cannot mine, with where your spare is.
 - **Craft log:** the same for everything you have added, counting your stock once. ⚙ Settings chooses whether market goods ready to
   collect or listed for sale count as yours.
 - **Inventory:** everything it has seen that is yours, where it is, and what it would sell for.

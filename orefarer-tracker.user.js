@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Orefarer Tracker
 // @namespace    orefarer-tools
-// @version      1.15.0
+// @version      1.16.0
 // @description  Tracks your production jobs and asteroid deposits, and plans drone hauling. Sends nothing to the game. Optionally presses max in the refine dialog (off by default).
 // @author       Celasha and Claude, thank you to Bromancing_Llama, creator of the Orefarer Tools wiki and calculators
 // @license      CC-BY-NC-SA-4.0
@@ -21,7 +21,7 @@
 (function () {
     'use strict';
 
-    const VERSION = '1.15.0'; // Shown under Settings. Keep the same as @version above
+    const VERSION = '1.16.0'; // Shown under Settings. Keep the same as @version above
     const DATA_KEY = 'orefarerTracker.data';
     const UI_KEY = 'orefarerTracker.ui';
     const SERVICES = { refiners: 'Refine', '3d_printers': 'Print', factories: 'Fabricate' };
@@ -363,6 +363,7 @@
         showHotspots: true, // Name each hotspot on the game's map
         showRange: true, // Outline how far one flight can go
         showDestination: true, // Glow on the tile you are flying to
+        warnLaser: true, // Say so when you set off for something your fitted laser cannot mine
         mapZoom: 6, // The Map tab: pixels for one tile, where it is centred (null follows your ship), and one material
         mapCentre: null,
         mapMaterial: '',
@@ -619,7 +620,11 @@
             if (DRONES[drone.itemId]) owned[drone.itemId] = (owned[drone.itemId] ?? 0) + 1;
         }
         const bay = /drone_bay_t(\d)_(\d)/.exec(JSON.stringify(self.droneBay ?? ''));
+        const engine = [self.engine].flat().find(Boolean);
         data.mining = {
+            coins: self.wallet?.available ?? 0, // Silver coins you can spend
+            // Slingshots go by your engine's speed without tuning
+            slingSeconds: engine?.baseUnfueledTimePerDistance ?? engine?.timePerDistance ?? null,
             lasers: self.laser.filter(Boolean).map(({ name, rate, materials, power }) => ({ name, rate, materials, power })),
             material: self.mining?.materialId ?? null,
             asteroidId: self.mining?.asteroidId ?? null,
@@ -1061,12 +1066,13 @@
      * does not start again by itself. Fuel or storage running out stops the drones, after which the hold fills.
      * @returns {{seconds: number, reason: string}} reckoned with your hold, fuel and station as last seen
      */
-    function miningLimit(entry, drones, { rate, share, station }) {
+    function miningLimit(entry, drones, { rate, share, station }, emptyHold = false) {
         const mining = data.mining;
         const material = entry.material.replace(/ /g, '_');
         const slots = mining.slots ?? [];
-        const free =
-            slots
+        const free = emptyHold
+            ? mining.slotCapacity * mining.slotVolume
+            : slots
                 .filter((slot) => slot.itemId === material && slot.kind === 'raw')
                 .reduce((sum, slot) => sum + Math.max(0, mining.slotVolume - slot.amount), 0) +
             Math.max(0, mining.slotCapacity - mining.usedSlots) * mining.slotVolume;
@@ -1084,8 +1090,9 @@
         const burn = drones
             .filter((drone) => station.distance <= drone.range)
             .reduce((sum, drone) => sum + (drone.qty * drone.burn) / drone.seconds, 0);
-        if (burn > 0 && mining.slots) {
-            limits.push({ seconds: afterDrones(fuel / burn), reason: 'drone fuel runs out' });
+        const flown = share < 1 ? burn : burn * Math.min(1, rate / hauling(drones, station.distance));
+        if (flown > 0 && mining.slots) {
+            limits.push({ seconds: afterDrones(fuel / flown), reason: 'drone fuel runs out' });
         }
         if (station.room !== undefined) {
             limits.push({ seconds: afterDrones(station.room / (rate * share)), reason: `${station.name} is full` });
@@ -1096,6 +1103,16 @@
         return limits.sort((a, b) => a.seconds - b.seconds)[0];
     }
 
+    /** What it takes to get going again. Mining never resumes by itself */
+    function restartAdvice(reason, reaches) {
+        if (reason === 'the asteroid runs out') return 'There is nothing left to restart, so find another spot.';
+        if (reason === 'drone fuel runs out') return 'Unload and refuel at a station, then come back.';
+        if (reason.endsWith(' is full')) return 'Make room there or change drop-off, then unload and come back.';
+        return reaches
+            ? 'Once your drones have made room, start mining again, or fly off and unload first.'
+            : 'Unload your hold at a station, then come back.';
+    }
+
     /** That limit as a sentence, with what it yields */
     function limitText(entry, drones, option) {
         const { seconds, reason } = miningLimit(entry, drones, option);
@@ -1103,14 +1120,15 @@
         return (
             `Mining stops after about ${duration(seconds)}, when ${reason}: about ` +
             `${Math.round(ore).toLocaleString()} m³ ore, ${Math.round(ore * entry.quality).toLocaleString()} m³ refined. ` +
-            'Restart it by hand after that.'
+            restartAdvice(reason, option.share > 0)
         );
     }
 
     /** Stations drones could drop off at: the one set now, then home, then the others, nearest to the deposit first */
     function dropOffChoices(entry) {
         const away = (station) => Math.hypot(entry.x - station.x, entry.y - station.y);
-        const others = Object.values(data.stations)
+        const others = Object.entries(data.stations)
+            .map(([id, station]) => ({ id, ...station }))
             .filter((station) => station.x !== undefined && station.phase !== 'construction')
             .sort((a, b) => away(a) - away(b));
         const named = (point) =>
@@ -1234,6 +1252,15 @@
         }
         if (message?.type !== 'snapshot' && message?.type !== 'world') return false;
         const body = message.data ?? {};
+        if (Array.isArray(body.slingshots?.sites)) {
+            data.slingshots = body.slingshots.sites.map(({ name, x, y, nextDepartureAt, queueLength }) => ({
+                name,
+                x,
+                y,
+                nextDepartureAt,
+                queueLength,
+            }));
+        }
         if (Array.isArray(body.hotspots)) {
             data.hotspots = body.hotspots.map(({ x, y, materialId }) => ({ x, y, materialId }));
         }
@@ -2333,6 +2360,18 @@
         .inventory tr.group td { background: #222a36; font-weight: bold; cursor: pointer; padding-top: 4px; padding-bottom: 4px; }
         .inventory td.detail { padding-left: 30px; }
         .explained { text-decoration: underline dotted; cursor: help; }
+        table.plain { width: auto; }
+        .plain th, .plain td { padding-right: 16px; }
+        .plain .explained { text-decoration: none; }
+        .plain .spot { color: #8ab4f8; cursor: pointer; }
+        .plain tr.joined td { border-bottom: 0; }
+        .card { display: inline-block; margin: 2px 0 6px; padding: 6px 12px; background: #1d222b; border: 1px solid #2b313b; border-radius: 6px; }
+        .card table { width: auto; }
+        .card th, .card td { position: static; padding: 2px 20px 2px 0; border: 0; box-shadow: none; background: none; }
+        .card th { border-bottom: 1px solid #39414f; }
+        .card td:first-child { color: #9aa3ae; }
+        .card tr.lead td { font-weight: bold; }
+        .card ul { margin: 2px 0; padding-left: 18px; }
         .status { padding: 2px 6px 4px; border-bottom: 1px solid #2b313b; }
         .muted { color: #8d98a6; font-weight: normal; }
         .ready { color: #6fdc8c; font-weight: bold; }
@@ -2468,6 +2507,11 @@
                     'It moves with you as you fly. Pan or zoom out to see it.'
             ),
             element('h4', { textContent: 'Mining' }),
+            setting(
+                'warnLaser',
+                'Warn when your laser cannot mine where you are flying',
+                'Goes by what your craft log is short of on that asteroid, or else its main ore. Only asteroids the tracker has seen.'
+            ),
             setting(
                 'hideTimeUntilFull',
                 "Hide the game's time until full while drones are carrying",
@@ -2853,22 +2897,6 @@
         '~ means about. Until you have mined enough ore to refine into what you are short. ' +
         'The last of it may still be on its way by drone, and it needs refining.';
 
-    /** The Craft tabs' line for the material being mined now */
-    function miningNow(material, short) {
-        const ore = oreStillToMine(material, short);
-        if (!ore) return null;
-        const node = timed('div', (line) => {
-            const left = ore.left();
-            line.textContent =
-                left > 0
-                    ? `Mining now: enough in ~${duration(left / ore.rate)} (${Math.ceil(left).toLocaleString()} m³ more ore at ${(ore.quality * 100).toFixed(1)}%)`
-                    : 'Mining now: enough mined';
-            line.className = 'ready explained';
-        });
-        node.title = MINED_ENOUGH;
-        return node;
-    }
-
     /** How long to stay where you are for the craft log, or null if it does not need what you are mining */
     function logCountdown() {
         const material = data.mining?.material;
@@ -2889,40 +2917,564 @@
         });
     }
 
-    /** Where to mine a material, from the asteroids seen so far */
+    /** How a deposit would be mined with your own lasers and drones, or null if you have no laser for it */
+    function miningSetup(entry, drones, spares) {
+        const material = entry.material.replace(/ /g, '_');
+        const nonstop = nonstopOption(entry, drones, spares);
+        if (nonstop?.owned) return nonstop;
+        const rate = ownRate(material);
+        if (!(rate > 0)) return null;
+        // Drones carry too little to count as nonstop, but what they do carry still puts off the full hold
+        const [nearest] = dropOffChoices(entry).sort((a, b) => a.distance - b.distance);
+        const station = nearest ?? { name: 'a station', distance: Infinity, current: true };
+        const laser = LASERS.filter((one) => one.materials.includes(material) && spares.has(one.id)).sort(
+            (a, b) => b.tier - a.tier
+        )[0];
+        return {
+            fitted: miningRate(material) !== null,
+            laser,
+            places: spares.get(laser?.id) ?? null,
+            rate,
+            station,
+            share: nearest ? Math.min(1, hauling(drones, nearest.distance) / rate) : 0,
+        };
+    }
+
+    /** One deposit as a way to get an amount of refined material: how long, and whether it stops before then */
+    function supply(deposit, short, drones, spares, emptyHold = true) {
+        const ore = short / deposit.quality;
+        const setup = miningSetup(deposit, drones, spares);
+        if (!setup) return null;
+        const mine = ore / setup.rate;
+        // For a trip you have yet to make, you can unload first
+        const stop = miningLimit(deposit, drones, setup, emptyHold);
+        const trip = travel(data.position, deposit);
+        const fly = deposit.distance > 0 ? trip.seconds : 0;
+        const runs = stop.seconds >= mine ? 1 : Math.ceil(mine / Math.max(stop.seconds, 1));
+        return { deposit, ore, setup, mine, stop, trip, fly, total: fly + mine, runs };
+    }
+
+    const mark = (textContent, title, className = 'explained') => element('span', { className, textContent, title });
+
+    /** What share the drones take, and the fuel they burn doing it over that long */
+    function carrying({ share, station, rate }, seconds, drones) {
+        if (!(share > 0)) {
+            const reach = Math.max(0, ...drones.map((drone) => drone.range));
+            return mark(
+                'none',
+                `Too far for your drones: they reach ${+reach.toFixed(1)} distance, and ${station.name} is ` +
+                    `${station.distance.toFixed(1)} from here.`
+            );
+        }
+        const burn = drones
+            .filter((drone) => station.distance <= drone.range)
+            .reduce((sum, drone) => sum + (drone.qty * drone.burn) / drone.seconds, 0);
+        // Drones that keep up only fly as often as the digging needs
+        const fuel = burn * (share < 1 ? 1 : Math.min(1, rate / hauling(drones, station.distance))) * seconds;
+        const name = words(data.mining.fuelType);
+        const price = data.prices?.[`refined:${data.mining.fuelType}`]?.sell ?? null;
+        const cost = price === null ? '' : `, about ${credits(fuel * price)} C`;
+        return mark(
+            `${Math.round(share * 100)}% · ${fuel.toFixed(1)} m³ fuel${cost}`,
+            `Share of what you mine that they carry, and the ${name} they burn while you mine. ` +
+                (price === null
+                    ? `No asking price seen for ${name}. Open the market in the game.`
+                    : `${name} at ${price.toLocaleString()} C per m³, the last asking price seen.`)
+        );
+    }
+
+    /** Refined m³ you would still lack when mining stops */
+    const stillShort = ({ deposit, ore, mine, stop }) =>
+        Math.ceil(ore * deposit.quality * (1 - stop.seconds / mine)).toLocaleString();
+
+    /** Whether you get the amount before mining stops, and ∞ where drones keep up */
+    function verdict({ deposit, ore, setup, mine, stop, runs }, mining, drones) {
+        const material = deposit.material.replace(/ /g, '_');
+        // Where they cannot reach the nearest station, moving their drop-off there would do nothing
+        const changes = changesNeeded(
+            setup.share > 0 ? setup : { ...setup, station: { ...setup.station, current: true } }
+        );
+        const hauls = data.mining.haulOre;
+        if (setup.share > 0 && hauls && hauls !== 'all' && hauls !== material) {
+            changes.push(`Set your drones to carry ${words(material)}.`);
+        }
+        const carried =
+            setup.share >= 1
+                ? `Drones can carry all of it to ${setup.station.name}.`
+                : setup.share > 0
+                  ? `Drones carry about ${Math.round(setup.share * 100)}% of it to ${setup.station.name}.`
+                  : 'Your drones cannot reach a drop-off station from here.';
+        const unchecked =
+            setup.share > 0 && setup.station.room === undefined
+                ? [`Room at ${setup.station.name} is not checked. Open it in the game.`]
+                : [];
+        const basis = mining
+            ? 'Reckoned with your hold and drone fuel as last seen.'
+            : 'Reckoned with an empty hold, so unload before you go. Drone fuel is as last seen.';
+        const detail = [...changes, carried, ...unchecked, basis];
+        const sentence =
+            runs === 1
+                ? 'You get the whole amount before anything stops the mining.'
+                : (mining
+                      ? `Mining stops in ${duration(stop.seconds)}, when ${stop.reason}, `
+                      : `Mining stops after about ${duration(stop.seconds)}, when ${stop.reason}, `) +
+                  `${stillShort({ deposit, ore, mine, stop })} m³ short. ${restartAdvice(stop.reason, setup.share > 0)}`;
+        const spare = setup.fitted ? null : setup.laser;
+        const fit = spare
+            ? `Fit your ${spare.name} first: your fitted laser cannot mine ${words(material)}. You have one ` +
+              `${[...setup.places].join(' and ')}. Lasers are changed at a station.`
+            : '';
+        const marks = [
+            ' ',
+            mark(runs === 1 ? '✓' : '⚠', [sentence, ...detail].join('\n'), runs === 1 ? 'explained ready' : 'explained'),
+            setup.share >= 1 ? ' ' : '',
+            setup.share >= 1 ? mark('∞', 'Drones can keep up, so you can leave it mining past what you need.') : '',
+            spare ? ' · ' : '',
+            spare ? mark('fit laser', fit) : '',
+        ];
+        const reason = stop.reason.charAt(0).toUpperCase() + stop.reason.slice(1);
+        const facts = {
+            carry: carrying(setup, runs === 1 ? mine : stop.seconds, drones),
+            drop: setup.share > 0 ? setup.station.name : '—',
+            stops: runs === 1 ? 'No' : `${reason} at ${duration(stop.seconds)}`,
+        };
+        const notes = [...changes, ...unchecked];
+        return { marks, sentence, facts, notes };
+    }
+
+    /** Your best laser for a material that is not fitted, and where it is */
+    function spareLaser(material, spares = sparedLasers()) {
+        const [laser] = LASERS.filter((one) => one.materials.includes(material) && spares.has(one.id)).sort(
+            (a, b) => b.tier - a.tier
+        );
+        return laser && { ...laser, places: [...spares.get(laser.id)] };
+    }
+
+    // ---- A warning when you set off for something your fitted laser cannot mine
+
+    /** What you are likely flying there for, if nothing fitted can mine it: a shortage on your craft log, or the main ore */
+    function missingLaser(to) {
+        const asteroid = Object.values(data.asteroids).find((entry) => entry.x === to.x && entry.y === to.y);
+        const deposits = (asteroid?.deposits ?? [])
+            .filter((deposit) => deposit.mass >= MIN_MASS)
+            .map((deposit) => ({ ...deposit, id: deposit.material.replace(/ /g, '_') }))
+            .filter((deposit) => LASERS.some((laser) => laser.materials.includes(deposit.id)));
+        if (!deposits.length) return null;
+        const list = craftLog();
+        const short = list.length ? craftPlan(list).materials.filter((entry) => entry.short > 0) : [];
+        let wanted = deposits.filter((deposit) => short.some((entry) => entry.id === deposit.id));
+        const listed = wanted.length > 0;
+        if (!listed) wanted = [[...deposits].sort((a, b) => b.mass * b.quality - a.mass * a.quality)[0]];
+        if (wanted.some((deposit) => miningRate(deposit.id) !== null)) return null;
+        return { materials: wanted.map((deposit) => deposit.id), listed };
+    }
+
+    let warning = null; // { host, text }
+    let dismissed = null; // The flight whose warning you closed
+
+    function showLaserWarning() {
+        const to = ui.warnLaser && data.mining ? destination() : null;
+        const flight = data.mining?.route?.startedAt;
+        const missing = to && flight !== dismissed ? missingLaser(to) : null;
+        if (!missing) {
+            if (warning) warning.host.style.display = 'none';
+            return;
+        }
+        if (!warning) {
+            const host = element('div');
+            const text = element('span');
+            const close = element('button', { textContent: '✕', title: 'Close this warning for this flight' });
+            close.style.cssText = 'margin-left:10px;background:none;border:0;color:inherit;cursor:pointer;font:inherit';
+            close.addEventListener('click', () => {
+                dismissed = data.mining?.route?.startedAt;
+                showLaserWarning();
+            });
+            const box = element('div', {}, [text, close]);
+            box.style.cssText =
+                'position:fixed;top:64px;left:50%;transform:translateX(-50%);z-index:60;max-width:90vw;' +
+                'background:#2b2112;color:#ffd98a;border:1px solid #d9a441;border-radius:6px;padding:8px 12px;' +
+                'font:13px sans-serif;cursor:help';
+            box.title =
+                'From the tracker. ⚠ means none of your fitted lasers can mine what you are likely going there for: ' +
+                'something your craft log is short of, or else the main ore. Lasers are changed at a station. ' +
+                '⚙ Settings can turn this off.';
+            host.attachShadow({ mode: 'open' }).append(box);
+            document.body.appendChild(host);
+            warning = { host, text };
+        }
+        const spares = sparedLasers();
+        const advice = missing.materials.map((material) => {
+            const laser = spareLaser(material, spares);
+            return laser
+                ? `You have a ${laser.name} ${laser.places.join(' and ')}.`
+                : `No ${words(material)} laser of yours has been seen.`;
+        });
+        const text =
+            `⚠ Your laser cannot mine ${missing.materials.map(words).join(' or ')} at ${to.x}, ${to.y}` +
+            `${missing.listed ? ', which your craft log needs' : ''}. ${advice.join(' ')}`;
+        if (warning.text.textContent !== text) warning.text.textContent = text;
+        warning.host.style.display = '';
+    }
+
+    const openSources = new Set(); // Materials whose details are showing
+
+    /** Coordinates that outline their tile without also opening the row they are in */
+    function spotPlace(deposit) {
+        const node = coordinates(deposit);
+        node.className = 'explained spot';
+        node.addEventListener('click', (event) => event.stopPropagation());
+        return node;
+    }
+
+    /** One line of the table for a spot, and the sentences shown when its row is opened */
+    function supplyLine(way, drones, note = '', why = '') {
+        const { deposit, fly, stop, runs } = way;
+        // Only what you would have when mining stops, if that is before you have enough
+        const mine = runs === 1 ? way.mine : stop.seconds;
+        const ore = way.ore * (mine / way.mine);
+        const refined = (runs === 1 ? Math.ceil : Math.floor)(ore * deposit.quality);
+        const { marks, sentence, facts, notes } = verdict(way, false, drones);
+        const split = `Fly ${duration(fly)}, mine ${duration(mine)}`;
+        const { cell, notes: slingNotes } = flying(way.trip);
+        const whole = Math.ceil(way.ore * deposit.quality).toLocaleString();
+        return {
+            way,
+            where: [note ? mark('↳ ', why) : '', spotPlace(deposit), ...marks],
+            refined:
+                runs === 1
+                    ? refined.toLocaleString()
+                    : `${refined.toLocaleString()} of ${whole}`,
+            time: mark(
+                duration(fly + mine),
+                `${split}, from where you are now` +
+                    (way.trip.sling && data.mining.coins >= 1 ? ', by slingshot.' : '.')
+            ),
+            card: {
+                deposit,
+                note: note.replace(': ', ''),
+                why,
+                get: mark(
+                    runs === 1 ? `✓ all ${whole} m³` : `⚠ ${refined.toLocaleString()} of ${whole} m³`,
+                    sentence,
+                    runs === 1 ? 'explained ready' : 'explained'
+                ),
+                total: duration(fly + mine),
+                fly: fly > 0 ? cell : duration(0),
+                mine: duration(mine),
+                quality: `${(deposit.quality * 100).toFixed(1)}%`,
+                ore: `${Math.ceil(ore).toLocaleString()} m³`,
+                ...facts,
+                notes: [...notes, ...(fly > 0 ? slingNotes : [])],
+            },
+        };
+    }
+
+    /**
+     * Seconds to get everything by mining one spot until it stops, unloading, and finishing at another that does not
+     * stop. null unless that is how the two stand.
+     */
+    function finishVia(first, rest) {
+        if (!(first.runs > 1) || rest.runs !== 1) return null;
+        const [station] = dropOffChoices(first.deposit).sort((a, b) => a.distance - b.distance);
+        const legs = station
+            ? [travel(first.deposit, station), travel(station, rest.deposit)]
+            : [travel(first.deposit, rest.deposit)];
+        const onward = legs.reduce((sum, leg) => sum + leg.seconds, 0);
+        const slung = data.mining.coins >= 1 ? legs.filter((leg) => leg.sling).length : 0;
+        const missing = first.ore * first.deposit.quality * (1 - first.stop.seconds / first.mine);
+        const digging = missing / rest.deposit.quality / rest.setup.rate;
+        return {
+            seconds: first.fly + first.stop.seconds + onward + digging,
+            title:
+                `Mine at ${first.deposit.x}, ${first.deposit.y} until it stops, ` +
+                (station ? `unload at ${station.name}, ` : '') +
+                (slung ? `using a slingshot on the way (${slung} silver coin${slung > 1 ? 's' : ''}), ` : '') +
+                `then get the other ${Math.ceil(missing).toLocaleString()} m³ at ` +
+                `${rest.deposit.x}, ${rest.deposit.y} (${duration(digging)} of mining).`,
+        };
+    }
+
+    /** Adds to each spot that stops early how long it takes to get all of it, going on to one that does not */
+    function addTimeForAll(lines, ways) {
+        const rest = ways.find((way) => way && way.runs === 1);
+        lines.forEach((line, index) => {
+            const way = ways[index];
+            if (!way) return;
+            if (way.runs === 1) {
+                line.card.all = line.card.total;
+                return;
+            }
+            const via = rest && finishVia(way, rest);
+            if (!via) return;
+            line.card.all = mark(duration(via.seconds), via.title);
+            line.time = element('span', {}, [line.time, mark(` (${duration(via.seconds)})`, `In brackets, the time to get all of it. ${via.title}`)]);
+        });
+        return lines;
+    }
+
+    const SLING_BOOST = 5; // What one silver coin buys. Faster launches cost 3 and 6
+
+    /**
+     * The time to fly somewhere: straight there, or to a slingshot, across to another and on from it, when that is
+     * clearly quicker. Departure waits are as last seen; others joining the queue are not allowed for.
+     * @returns {{seconds: number, direct: number, sling: ?object}} sling is set whether or not you hold a coin
+     */
+    function travel(from, to) {
+        const mining = data.mining;
+        const pace = mining?.flightSeconds ?? 0;
+        if (!from || !(pace > 0)) return { seconds: 0, direct: 0, sling: null };
+        const direct = gap(from, to) * pace;
+        const reach = (FLIGHT_LIMIT[mining.shipTier] ?? 50) * SLING_BOOST;
+        let sling = null;
+        for (const board of data.slingshots ?? []) {
+            const approach = gap(from, board) * pace;
+            if (approach >= direct) continue;
+            const wait = Math.max(0, (board.nextDepartureAt ?? 0) - (serverNow() + approach));
+            for (const arrive of data.slingshots) {
+                const across = gap(board, arrive);
+                if (!(across > 0) || across > reach) continue;
+                const launch = Math.ceil(Math.ceil(across * mining.slingSeconds) / SLING_BOOST);
+                const seconds = approach + wait + launch + gap(arrive, to) * pace;
+                if (!sling || seconds < sling.seconds) sling = { seconds, wait, board, arrive };
+            }
+        }
+        // Worth a coin only if it saves a fifth of the time, and at least a minute
+        if (sling && !(sling.seconds < direct * 0.8 && direct - sling.seconds >= 60)) sling = null;
+        return { seconds: sling && mining.coins >= 1 ? sling.seconds : direct, direct, sling };
+    }
+
+    /** The flying time as shown, and what to know before going by slingshot */
+    function flying(trip) {
+        const { sling } = trip;
+        if (!sling) return { cell: duration(trip.seconds), notes: [] };
+        const { board, arrive, wait } = sling;
+        const route =
+            `board ${board.name} at (${board.x}, ${board.y}), launch to ${arrive.name} at (${arrive.x}, ${arrive.y})` +
+            (wait > 0 ? `, after a wait of about ${duration(wait)} for its departure` : '');
+        if (data.mining.coins >= 1) {
+            return {
+                cell: mark(
+                    `${duration(sling.seconds)} by slingshot`,
+                    `You ${route}, for 1 silver coin. Flying straight takes ${duration(trip.direct)}.`
+                ),
+                notes: [`Slingshot: ${route}. It costs 1 silver coin.`],
+            };
+        }
+        return {
+            cell: mark(
+                `${duration(trip.direct)} (${duration(sling.seconds)} by slingshot)`,
+                `With a silver coin you could ${route}. Your wallet had none when last seen.`
+            ),
+            notes: [`With a silver coin, a slingshot would take ${duration(sling.seconds)}: ${route}.`],
+        };
+    }
+
+    /** A spot you are mining now, with its time counting down */
+    function minedLine(deposit, material, short, drones, spares) {
+        const ore = oreStillToMine(material, short);
+        const left = ore.left();
+        const here = left > 0 ? supply(deposit, left * deposit.quality, drones, spares, false) : null;
+        const { marks, sentence, facts, notes } = here ? verdict(here, true, drones) : { marks: [], notes: [] };
+        const countdown = () => {
+            const node = timed('span', (span) => {
+                const seconds = ore.left() / ore.rate;
+                span.textContent = seconds > 0 ? duration(seconds) : 'mined';
+                span.className = 'ready explained';
+            });
+            node.title = MINED_ENOUGH;
+            return node;
+        };
+        const amountLeft = Math.ceil(left * ore.quality).toLocaleString();
+        return {
+            here,
+            line: {
+                way: here,
+                where: [spotPlace(deposit), ' ', mark('mining', MINED_ENOUGH, 'explained ready'), ...marks],
+                refined: amountLeft,
+                time: countdown(),
+                card: {
+                    deposit,
+                    note: 'Mining now',
+                    why: MINED_ENOUGH,
+                    get: here
+                        ? mark(
+                              `${here.runs === 1 ? '✓' : '⚠'} ${amountLeft} m³ more`,
+                              sentence,
+                              here.runs === 1 ? 'explained ready' : 'explained'
+                          )
+                        : 'Enough mined',
+                    total: countdown(),
+                    fly: 'here',
+                    mine: countdown(),
+                    quality: `${(ore.quality * 100).toFixed(1)}%`,
+                    ore: `${Math.ceil(left).toLocaleString()} m³ more`,
+                    ...(facts ?? { carry: '—', drop: '—', stops: '—' }),
+                    notes,
+                },
+            },
+        };
+    }
+
+    const withAll = (lines) => addTimeForAll(lines, lines.map((line) => line.way));
+
+    /** Where to mine a material, from the asteroids seen so far. The first line is the one to go by */
     function sources(row) {
-        if (!row.short) return ['Enough'];
+        const only = (text) => [{ where: [text], refined: '', time: '' }];
+        if (!row.short) return only('Enough');
         if (REFINED_FROM[row.id]) {
             const inputs = Object.keys(REFINED_FROM[row.id]).map(words).join(', ');
-            return [`Refine from ${inputs} (added below)`];
+            return only(`Refine from ${inputs} (added below)`);
         }
-        if (MINED_ALLOYS[row.id]) return [`Mine as an unrefined alloy (${MINED_ALLOYS[row.id]})`];
-        const current = miningNow(row.id, row.short);
-        const rate = ownRate(row.id);
+        if (MINED_ALLOYS[row.id]) return only(`Mine as an unrefined alloy (${MINED_ALLOYS[row.id]})`);
         const found = Object.values(data.asteroids).flatMap((asteroid) =>
             asteroid.deposits
                 .filter((deposit) => deposit.material.replace(/ /g, '_') === row.id && deposit.mass >= MIN_MASS)
-                .map((deposit) => ({ ...deposit, x: asteroid.x, y: asteroid.y, distance: distanceTo(asteroid) }))
+                .map((deposit) => ({
+                    ...deposit,
+                    x: asteroid.x,
+                    y: asteroid.y,
+                    asteroidId: asteroid.id,
+                    distance: distanceTo(asteroid),
+                }))
         );
-        if (!found.length) return [current ?? 'No deposit seen yet'];
+        if (!found.length) return only('No deposit seen yet');
+
+        const drones = data.mining ? fleetStats() : [];
+        const spares = data.mining ? sparedLasers() : new Map();
+        const ways = found.map((deposit) => supply(deposit, row.short, drones, spares)).filter(Boolean);
+        const mined = oreStillToMine(row.id, row.short)
+            ? found.find((deposit) => deposit.asteroidId === data.mining.asteroidId)
+            : null;
+        const fewer = 'Another spot that needs fewer restarts than the one above.';
+        const part = 'A faster spot, but mining stops there before you have enough.';
+        if (mined) {
+            // The spot being mined comes first, with its countdown. Others only if they are better
+            const { here, line } = minedLine(mined, row.id, row.short, drones, spares);
+            const others = here ? ways.filter((way) => way.deposit.asteroidId !== mined.asteroidId) : [];
+            const [steadier] = [...others].sort((a, b) => a.runs - b.runs || a.total - b.total);
+            const [soonest] = [...others].sort((a, b) => a.total - b.total);
+            if (steadier && steadier.runs < here.runs) return withAll([line, supplyLine(steadier, drones, 'Instead: ', fewer)]);
+            if (soonest && soonest.total < (here.total * 2) / 3) {
+                const why = soonest.runs > 1 ? part : 'A spot that would be done sooner.';
+                return withAll([line, supplyLine(soonest, drones, 'Sooner: ', why)]);
+            }
+            return withAll([line]);
+        }
+        if (ways.length) {
+            // The fewest restarts first, then the soonest done. A much sooner one that needs more is offered too
+            const [pick] = [...ways].sort((a, b) => a.runs - b.runs || a.total - b.total);
+            const [soonest] = [...ways].sort((a, b) => a.total - b.total);
+            const lines = [supplyLine(pick, drones)];
+            if (soonest.runs > pick.runs && soonest.total < (pick.total * 2) / 3) {
+                lines.push(supplyLine(soonest, drones, 'Faster for part: ', part));
+            }
+            return withAll(lines);
+        }
         const nearest = [...found].sort((a, b) => (a.distance ?? 0) - (b.distance ?? 0) || b.quality - a.quality)[0];
         const best = [...found].sort((a, b) => b.quality - a.quality)[0];
-        const describe = (label, deposit) =>
-            element('div', {}, [
-                `${label} `,
-                coordinates(deposit),
-                `: mine ${Math.ceil(row.short / deposit.quality).toLocaleString()} m³ at ${(deposit.quality * 100).toFixed(1)}%`,
-                rate
-                    ? element('span', {
-                          className: 'explained',
-                          textContent: ` · ${duration(row.short / deposit.quality / rate)}`,
-                          title: 'Time to mine that much with your laser for it. Flying there is not included.',
-                      })
-                    : '',
-            ]);
+        const none = data.mining && ownRate(row.id) === null;
+        const describe = (deposit, note, why) => ({
+            where: [
+                note ? mark('↳ ', why) : '',
+                spotPlace(deposit),
+                none ? ' · ' : '',
+                none ? mark('no laser', `No ${words(row.id)} laser fitted, and the tracker has not seen one you own.`) : '',
+            ],
+            refined: Math.ceil(row.short).toLocaleString(),
+            time: mark('—', 'No time without a laser to reckon it by.'),
+            card: {
+                deposit,
+                note: note.replace(': ', ''),
+                why,
+                get: `${Math.ceil(row.short).toLocaleString()} m³`,
+                total: '—',
+                fly: data.mining?.flightSeconds ? duration((deposit.distance ?? 0) * data.mining.flightSeconds) : '—',
+                mine: '—',
+                quality: `${(deposit.quality * 100).toFixed(1)}%`,
+                ore: `${Math.ceil(row.short / deposit.quality).toLocaleString()} m³`,
+                carry: '—',
+                drop: '—',
+                stops: '—',
+                notes: none ? [`No ${words(row.id)} laser of yours has been seen.`] : [],
+            },
+        });
         const same = nearest.x === best.x && nearest.y === best.y;
-        const places = same ? [describe('At', nearest)] : [describe('Nearest', nearest), describe('Best', best)];
-        return current ? [current, ...places] : places;
+        return same
+            ? [describe(nearest, '')]
+            : [describe(nearest, ''), describe(best, 'Best quality: ', 'The highest quality seen.')];
+    }
+
+    const CARD_ROWS = [
+        ['get', 'You get'],
+        ['total', 'Time here'],
+        ['all', 'Time for all'],
+        ['fly', 'Flying'],
+        ['mine', 'Mining'],
+        ['quality', 'Quality'],
+        ['ore', 'Ore to mine'],
+        ['carry', 'Drones carry'],
+        ['drop', 'Drop-off'],
+        ['stops', 'Stops early?'],
+    ];
+
+    /** The spots side by side, one column each, then what to do first */
+    function comparison(cards) {
+        const head = cards.map((card) =>
+            element('th', {}, [
+                spotPlace(card.deposit),
+                card.note ? mark(` ${card.note.toLowerCase()}`, card.why, 'muted') : '',
+            ])
+        );
+        const body = CARD_ROWS.map(([key, label]) =>
+            element(
+                'tr',
+                { className: key === 'get' || key === 'all' ? 'lead' : '' },
+                [label, ...cards.map((card) => card[key] ?? '—')].map((value) => element('td', {}, [value]))
+            )
+        );
+        const grid = element('table', {}, [element('tr', {}, [element('th'), ...head]), ...body]);
+
+        // Each thing to do once, saying which spot it is for when it is not for all of them
+        const notes = [...new Set(cards.flatMap((card) => card.notes))].map((note) => {
+            const wanting = cards.filter((card) => card.notes.includes(note));
+            const only = wanting.map((card) => `${card.deposit.x}, ${card.deposit.y}`).join(' and ');
+            return element('li', { textContent: wanting.length < cards.length ? `${note} (${only} only)` : note });
+        });
+        const todo = notes.length
+            ? [element('div', { className: 'title', textContent: 'Before you go' }), element('ul', {}, notes)]
+            : [];
+        return element('div', { className: 'card' }, [grid, ...todo]);
+    }
+
+    /** A material's rows: the spot to go by, any other worth knowing, and the details once opened */
+    function materialRows(entry, cells) {
+        const lines = sources(entry);
+        const cards = lines.map((line) => line.card).filter(Boolean);
+        const open = cards.length > 0 && openSources.has(entry.id);
+        // Opened, the box below covers every spot, so only the first line stays
+        const rows = (open ? lines.slice(0, 1) : lines).map((line, index) =>
+            row([
+                ...(index ? ['', '', '', ''] : cells),
+                element('span', {}, line.where),
+                line.refined,
+                line.time,
+            ])
+        );
+        // No rule between the lines of one material
+        for (const node of open ? rows : rows.slice(0, -1)) node.className = 'joined';
+        if (!cards.length) return rows;
+        for (const node of rows) {
+            node.style.cursor = 'pointer';
+            node.addEventListener('click', () => {
+                if (!openSources.delete(entry.id)) openSources.add(entry.id);
+                render();
+            });
+        }
+        if (open) {
+            const cell = element('td', { colSpan: 7 }, [comparison(cards)]);
+            rows.push(element('tr', {}, [cell]));
+        }
+        return rows;
     }
 
     // ---- A list you can type into, for choosing what to build
@@ -3047,6 +3599,12 @@
         return [...entries, ...planContent(list)];
     }
 
+    /** A table no wider than what is in it, without dotted underlines */
+    function narrow(node) {
+        node.className = 'plain';
+        return node;
+    }
+
     /** Blueprints, time, materials and jobs for a list of things to build */
     function planContent(list) {
         const content = [];
@@ -3132,16 +3690,18 @@
                       className: 'ready',
                       textContent: 'None needed: the parts are already made or in production.',
                   })
-                : table(
+                : narrow(table(
                 [
                     'Material',
                     'Need',
                     ['Have', 'Everything you hold. (+ ) is in your jobs, not collected yet'],
                     ['Short', 'Need, less what you have and what is in production'],
-                    'Where',
+                    ['Where', 'Click a row for the ore, the flying and mining time, and why mining would stop.'],
+                    ['Refined', 'm³ that spot gets you'],
+                    ['Time', 'Flying there and mining that much'],
                 ],
-                plan.materials.map((entry) => {
-                    return row([
+                plan.materials.flatMap((entry) => {
+                    return materialRows(entry, [
                         words(entry.id),
                         list.length > 1
                             ? element('span', {
@@ -3155,10 +3715,9 @@
                             : amount(entry.needed),
                         holding(entry.id, 'refined', entry.refined + entry.ore, entry.coming),
                         element('span', { textContent: amount(entry.short), className: entry.short ? '' : 'ready' }),
-                        element('div', {}, sources(entry)),
                     ]);
                 })
-            ),
+            )),
             element('h4', { textContent: 'Jobs, in order' }),
             table(
                 [
@@ -4723,6 +5282,7 @@
             if (!mapping) followMap();
             if (!panning && !ui.collapsed && destination()) redrawMap?.();
             showMining();
+            showLaserWarning();
             closeSettledFlight();
             renderIfChanged();
         }, 1000);
