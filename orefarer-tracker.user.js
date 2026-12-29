@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Orefarer Tracker
 // @namespace    orefarer-tools
-// @version      1.19.0
+// @version      1.20.0
 // @description  Tracks your production jobs and asteroid deposits, and plans drone hauling. Sends nothing to the game. Optionally presses max in the refine dialog (off by default).
 // @author       Celasha and Claude, thank you to Bromancing_Llama, creator of the Orefarer Tools wiki and calculators
 // @license      CC-BY-NC-SA-4.0
@@ -21,7 +21,7 @@
 (function () {
     'use strict';
 
-    const VERSION = '1.19.0'; // Shown under Settings. Keep the same as @version above
+    const VERSION = '1.20.0'; // Shown under Settings. Keep the same as @version above
     const DATA_KEY = 'orefarerTracker.data';
     const UI_KEY = 'orefarerTracker.ui';
     const SERVICES = { refiners: 'Refine', '3d_printers': 'Print', factories: 'Fabricate' };
@@ -349,7 +349,8 @@
         craftQty: 1,
         craftList: null, // Your craft log: [{ id, qty }]
         skillTarget: null, // Captain level you are aiming for
-        autoMax: false, // Press max in the refine dialog. Off unless you turn it on
+        autoMax: false, // Fill in amounts in the game's dialogs. Off unless you turn it on
+        lanes: 1, // How many lanes to split what you can make across. 1 fills in all of it
         countReady: true, // Count market goods waiting to be collected as yours
         countListed: true, // Count goods you have listed for sale as yours
         showAlloys: true, // Alloy deposits on the Asteroids tab
@@ -2233,6 +2234,89 @@
         }
     }
 
+    // ---- What a project pays against what its goods are worth, on the game's project tiles
+
+    /** Adds profit per item, and per hour of making it, under the payment shown on each tile still needed */
+    function showProjectProfit() {
+        for (const tile of document.querySelectorAll('.project-material')) {
+            const slot = tile.querySelector('.cargo-slot');
+            const shown = tile.querySelector('.project-reward .currency > span:not(.currency-icon)')?.textContent;
+            const [, name, left] = /^(.+?): ([\d.,]+) /.exec(slot?.getAttribute('aria-label') ?? '') ?? [];
+            const found =
+                name && shown && /project-material-needed/.test(tile.className)
+                    ? projectProfit(slot.getAttribute('data-category'), name, shown, left)
+                    : null;
+            note(
+                tile,
+                found?.text ?? '',
+                found?.title ?? '',
+                'display:block;text-align:center;font-size:12px;white-space:pre-line;cursor:help'
+            );
+            const added = tile.querySelector(':scope > [data-orefarer-note]');
+            if (added) added.style.color = found.profit > 0 ? '#6fdc8c' : found.profit < 0 ? '#ff8a80' : '';
+        }
+    }
+
+    function projectProfit(kind, name, shown, left) {
+        // A price per m³ can be a few credits, where rounding to whole ones would mislead
+        const sum = (value) =>
+            Math.abs(value) < 100 ? value.toLocaleString(undefined, { maximumFractionDigits: 2 }) : credits(value);
+        const gain = (value) => `${value > 0 ? '+' : ''}${sum(value)}`;
+        // Raw ore is left alone: whether its payment varies with quality is not known
+        if (kind !== 'printed' && kind !== 'refined') return null;
+        const printed = kind === 'printed';
+        const id = printed
+            ? Object.keys(RECIPES).find((key) => words(key).toLowerCase() === name.toLowerCase())
+            : name.toLowerCase().replace(/ /g, '_');
+        if (!id) return null;
+        // Always shown to two places
+        const pays = Number(shown.replace(/\D/g, '')) / 100;
+        const worth = printed ? valuation(id) : null;
+        const cost = printed ? worth.cost : priceOf(`refined:${id}`, ui.profitAt);
+        const profit = cost === null ? null : pays - cost;
+        const hour = printed && profit !== null ? profit / (worth.seconds / 3600) : null;
+        const unit = printed ? 'item' : 'm³';
+        const remaining = Number(left.replace(/,/g, ''));
+        const lines = [`The project pays ${sum(pays)} for each ${unit}.`];
+        if (printed) {
+            const parts = Object.entries(worth.materials).map(([material, n]) => `${amount(n)} ${words(material)}`);
+            lines.push(`Materials: ${parts.join(', ')}`);
+        }
+        if (cost === null) {
+            const missing = printed ? worth.missing.join(', ') : words(id);
+            lines.push(`No ${sideName()} seen for ${missing}, so there is no profit figure.`);
+        } else {
+            lines.push(
+                printed
+                    ? `The materials would fetch ${sum(cost)} at the ${sideName()}.`
+                    : `It would fetch ${sum(cost)} at the ${sideName()}.`,
+                `${gain(profit)} for each ${unit}` +
+                    (hour === null ? '.' : `, ${gain(hour)} per hour of ${duration(worth.seconds)} making it.`),
+                `${gain(profit * remaining)} for all ${amount(remaining)} still needed.`
+            );
+        }
+        if (printed) {
+            const asked = priceOf(`printed:${id}`, 'sell');
+            const bid = priceOf(`printed:${id}`, 'buy');
+            const market = [
+                bid === null ? 'no bids' : `best bid ${credits(bid)}`,
+                asked === null ? 'none for sale' : `asking ${credits(asked)}`,
+            ].join(', ');
+            lines.push(`On the market: ${market}.`);
+            const held = [
+                ...(data.mining?.slots ?? []).map((item) => ({ ...item, id: item.itemId })),
+                ...Object.values(data.stations).flatMap((station) => station.storage ?? []),
+            ]
+                .filter((item) => item.id === id && item.kind === 'printed')
+                .reduce((sum, item) => sum + item.amount, 0);
+            if (held) lines.push(`You have ${amount(held)}.`);
+        }
+        if (data.pricesAt) lines.push(`Prices ${duration(serverNow() - data.pricesAt)} old.`);
+        lines.push('Leaves out standing, fuel, travel, fees, and time spent mining or refining. Estimated by the tracker.');
+        const text = profit === null ? '–' : `${gain(profit)}${hour === null ? '' : `\n${gain(hour)}/h`}`;
+        return { text, title: lines.join('\n'), profit };
+    }
+
     // ---------------------------------------------------------------- Map
     // Our own overview, drawn from what the tracker has seen, so it can zoom out as far as you like. It asks the
     // game for nothing.
@@ -2695,6 +2779,23 @@
         return element('div', {}, [element('label', { title }, [box, ` ${label}`])]);
     }
 
+    /** How many lanes the amounts above are split across */
+    function laneChoice() {
+        const title =
+            'With 1, the whole of what you can make is filled in. With more, it is divided by the lanes that have no ' +
+            'job of yours at that facility. A job waiting for a lane counts as filling one.';
+        const count = element(
+            'select',
+            { title },
+            Array.from({ length: 10 }, (_, index) =>
+                element('option', { value: String(index + 1), textContent: String(index + 1) })
+            )
+        );
+        count.value = String(ui.lanes);
+        count.addEventListener('change', () => setUi({ lanes: Number(count.value) }));
+        return element('label', { title }, ['Lanes to use ', count]);
+    }
+
     function settingsContent() {
         const setting = (key, label, explanation) => {
             const box = element('input', { type: 'checkbox', checked: ui[key] });
@@ -2760,10 +2861,11 @@
             element('h4', { textContent: 'Game dialogs' }),
             setting(
                 'autoMax',
-                'Max and time buttons in the refine, print and fabricate dialogs',
-                "Presses the refine dialog's own max button when it opens, and adds time buttons under it that type in " +
-                    'the ore for a job of that length. Adds a max button to print and fabricate. It never queues or submits. This operates the game, so it goes beyond a read-only script: use it at your own risk.'
+                'Fill in amounts in the refine, print and fabricate dialogs',
+                "Fills the refine dialog when it opens, and adds time buttons under it that type in the ore for a job " +
+                    'of that length. Adds a button to print and fabricate that types in the quantity. It never queues or submits. This operates the game, so it goes beyond a read-only script: use it at your own risk.'
             ),
+            laneChoice(),
             element('p', { className: 'muted small', textContent: `Orefarer Tracker ${VERSION}` }),
         ];
     }
@@ -2899,10 +3001,15 @@
                 const refine = () =>
                     refineTask(words(task.materialId), task.target - task.progress, null, null);
                 const state = task.type === 'refine' && task.materialId ? refine().state : null;
+                const selling =
+                    task.type === 'sell_ore' && task.materialId
+                        ? sellPlan(task.materialId.replace(/ /g, '_'), task.target - task.progress)
+                        : null;
                 items.push({
                     group: state === 'collect' ? 'collect' : state === 'queued' ? 'underway' : 'could',
                     what,
                     live: state ? () => refine().text : null,
+                    ...(selling?.text && { what: `${what} · ${selling.text}`, title: selling.lines.join('\n') }),
                 });
             }
         }
@@ -3611,7 +3718,44 @@
         };
     }
 
-    /** Adds to each spot that stops early how long it takes to get all of it, going on to one that does not */
+    /**
+     * Seconds to get everything from one spot by unloading each time your hold fills and coming back for more.
+     * null unless the hold is what stops you, and the asteroid and the drop-off can take the whole amount.
+     */
+    function finishByHauling(way) {
+        const drones = data.mining ? fleetStats() : [];
+        const { deposit, setup, mine, stop, fly, runs } = way;
+        if (!(runs > 1) || stop.reason !== 'your hold fills') return null;
+        const [station] = dropOffChoices(deposit).sort((a, b) => a.distance - b.distance);
+        if (!station) return null;
+        // A later load starts with an empty hold, whatever you have aboard for the first
+        const fill = miningLimit(deposit, drones, setup, true);
+        if (fill.reason !== 'your hold fills') return null;
+        const trips = Math.ceil((mine - stop.seconds) / fill.seconds);
+        const legs = [travel(deposit, station), travel(station, deposit)];
+        const away = trips * legs.reduce((sum, leg) => sum + leg.seconds, 0);
+        // Others may be mining it while you are gone
+        const material = deposit.material.replace(/ /g, '_');
+        const own = data.mining.asteroidId === deposit.asteroidId && data.mining.material === material;
+        const drain = own ? Math.max(deposit.drain ?? 0, setup.rate) : (deposit.drain ?? 0) + setup.rate;
+        if (deposit.mass < mine * drain + away * (deposit.drain ?? 0)) return null;
+        if (setup.station.room !== undefined && setup.station.room < mine * setup.rate * setup.share) return null;
+        const slung = data.mining.coins >= 1 ? trips * legs.filter((leg) => leg.sling).length : 0;
+        const missing = Math.ceil(way.ore * deposit.quality * (1 - stop.seconds / mine));
+        return {
+            seconds: fly + mine + away,
+            title:
+                `Stay with ${deposit.x}, ${deposit.y}: each time your hold fills, unload at ${station.name} and come ` +
+                `back. ${trips} more trip${trips > 1 ? 's' : ''}, ${duration(away)} of flying, for the other ` +
+                `${missing.toLocaleString()} m³. Mining does not start again by itself.` +
+                (slung ? ` Uses slingshots (${slung} silver coin${slung > 1 ? 's' : ''}).` : ''),
+        };
+    }
+
+    /**
+     * Adds to each spot that stops early how long it takes to get all of it: by going on to one that does not, or by
+     * unloading and coming back, whichever is quicker.
+     */
     function addTimeForAll(lines, ways) {
         const rest = ways.find((way) => way && way.runs === 1);
         lines.forEach((line, index) => {
@@ -3621,7 +3765,9 @@
                 line.card.all = line.card.total;
                 return;
             }
-            const via = rest && finishVia(way, rest);
+            const [via] = [rest && finishVia(way, rest), finishByHauling(way)]
+                .filter(Boolean)
+                .sort((a, b) => a.seconds - b.seconds);
             if (!via) return;
             line.card.all = mark(duration(via.seconds), via.title);
             line.time = element('span', {}, [line.time, mark(` (${duration(via.seconds)})`, `In brackets, the time to get all of it. ${via.title}`)]);
@@ -4643,6 +4789,72 @@
     }
 
     /**
+     * The most yield a station's ore makes, and the raw ore the game takes to list an amount of it: the order form
+     * asks for yield, and takes your lowest quality first. Worked in the game's own units, ore in hundredths and
+     * quality in ten-thousandths, so the figures match the form's.
+     */
+    function oreListing(lots, wanted) {
+        const parts = lots
+            .map((lot) => [Math.round(lot.amount * 100), Math.round(lot.quality * 1e4)])
+            .filter(([ore, quality]) => ore > 0 && quality > 0)
+            .sort((a, b) => a[1] - b[1]);
+        const most = Math.floor((parts.reduce((sum, [ore, quality]) => sum + ore * quality, 0) + 5000) / 1e4);
+        const list = Math.min(most, Math.ceil(wanted * 100 - 1e-6));
+        let left = list * 1e4;
+        let raw = 0;
+        for (const [ore, quality] of parts) {
+            const taken = list === most ? ore : Math.min(ore, Math.max(0, Math.round(left / quality)));
+            raw += taken;
+            left -= taken * quality;
+        }
+        return { list: list / 100, raw: raw / 100 };
+    }
+
+    /**
+     * Where to post a sell order for the yield a task still wants, from what you hold. One station with enough if
+     * there is one, the nearest first; or else one order at each until it is covered.
+     * @returns {{text: string, lines: string[], covered: boolean}}
+     */
+    function sellPlan(material, need) {
+        const isOre = (item) => (item.itemId ?? item.id) === material && item.kind === 'raw';
+        const far = (station) =>
+            data.position && station.x !== undefined
+                ? Math.hypot(station.x - data.position.x, station.y - data.position.y)
+                : Infinity;
+        const places = Object.values(data.stations)
+            .map((station) => {
+                const lots = (station.storage ?? []).filter(isOre);
+                const name = station.name ?? 'a station';
+                return { name, lots, far: far(station), ...oreListing(lots, need) };
+            })
+            .filter((place) => place.list > 0)
+            .sort((a, b) => a.far - b.far);
+        const whole = places.find((place) => place.list >= need - 0.005);
+        const orders = [];
+        let left = need;
+        for (const place of whole ? [whole] : [...places].sort((a, b) => b.list - a.list)) {
+            if (!(left > 0.005)) break;
+            const order = { name: place.name, ...oreListing(place.lots, left) };
+            orders.push(order);
+            left -= order.list;
+        }
+        const aboard = oreListing((data.mining?.slots ?? []).filter(isOre), Math.max(0, left)).list;
+        const covered = !(left > 0.005);
+        const short = Math.max(0, left - aboard);
+        const parts = orders.map((order) => `list ${amount(order.list)} at ${order.name} (${amount(order.raw)} ore)`);
+        if (aboard > 0) parts.push(`unload your cargo's ${amount(aboard)} of yield`);
+        if (short > 0.005) parts.push(`mine ${amount(short)} more yield`);
+        const lines = [
+            `In the sell order form, type the yield: ${amount(need)} m³ is still wanted. The ore figure is what the ` +
+                'game will take from storage there, lowest quality first.',
+            ...orders.map((order) => `${order.name}: ${amount(order.list)} m³ of yield = ${amount(order.raw)} m³ of ore.`),
+            ...(aboard > 0 ? ["Ore in your ship's cargo has to be unloaded at a station before you can list it."] : []),
+            'Only ore in station storage can be listed. Storage is as the tracker last saw it.',
+        ];
+        return { text: parts.join(', then '), lines, covered };
+    }
+
+    /**
      * A task to sell ore, which counts by yield: ore times its quality. What you already hold counts.
      * @returns {{text: string, title: string, ready: boolean, ore: ?number}} ore is what is left to dig here
      */
@@ -4662,7 +4874,8 @@
             ...(ore > 0 ? [`At ${(quality * 100).toFixed(1)}% here, that is about ${Math.ceil(ore)} m³ more ore.`] : []),
             'Station storage is as the tracker last saw it. Estimated by the tracker.',
         ];
-        const title = lines.join('\n');
+        const plan = sellPlan(material, need);
+        const title = [...lines, '', ...plan.lines].join('\n');
         if (!(short > 0) || (ore !== null && !(ore > 0))) return { text: ' ✓ enough ore to sell', title, ready: true, ore: 0 };
         const text =
             ore === null
@@ -5493,9 +5706,46 @@
         });
     }
 
-    // The one thing here that operates the game rather than reading it: the refine dialog's own max button.
-    // It only fills the amount. Queuing the job is always left to you.
+    // What operates the game rather than reading it, here and below: filling in the amount in its dialogs.
+    // Queuing the job is always left to you.
     const maxedInputs = new WeakSet();
+
+    /**
+     * How many of the lanes you use at a facility here have no job of yours. A job counts from when it is queued,
+     * waiting or running, until it is done.
+     */
+    function freeLanes(kind) {
+        const here = stationHere();
+        const id = Object.keys(data.stations).find((key) => data.stations[key] === here);
+        const busy = Object.values(data.jobs).filter(
+            (job) =>
+                job.stationId === id &&
+                job.kind === kind &&
+                !(job.completesAt !== null && job.completesAt <= serverNow())
+        ).length;
+        return Math.max(0, ui.lanes - busy);
+    }
+
+    /** One free lane's part of the most you can make, rounded up so that the last lane takes what is left */
+    const laneShare = (most, free, step) => Math.ceil(most / free / step - 1e-6) * step;
+
+    const laneLabel = (free) => (free > 0 ? `1 of ${free} lane${free > 1 ? 's' : ''}` : 'lanes full');
+
+    const laneTitle = (free) =>
+        free > 0
+            ? `Added by the tracker. Fills in what you can make divided by your ${free} unfilled lane` +
+              `${free > 1 ? 's' : ''}, of the ${ui.lanes} you use (⚙ Settings). It does not queue anything.`
+            : `Added by the tracker. You have jobs in all ${ui.lanes} lanes you use here (⚙ Settings), so it fills ` +
+              'in nothing.';
+
+    /** Types one lane's share of the stored ore into the refine dialog */
+    function fillLaneShare(input) {
+        const most = refineMost(input.closest('.station-form'));
+        const free = freeLanes('refine');
+        if (free > 0 && most > 0 && Number.isFinite(most)) {
+            typeInto(input, Math.min(most, laneShare(most, free, 0.01)).toFixed(2));
+        }
+    }
 
     function pressMaxOnRefine() {
         if (!ui.autoMax) return;
@@ -5504,7 +5754,8 @@
         const button = input.closest('label')?.parentElement?.querySelector('.station-amount-slider button');
         if (!button || button.disabled) return;
         maxedInputs.add(input); // Once per dialog, so you can still clear or change the amount
-        button.click();
+        if (ui.lanes > 1) fillLaneShare(input);
+        else button.click();
     }
 
     // ---- Which finished station jobs pop up a notice. Hides it on screen only: nothing is dismissed or sent
@@ -5571,32 +5822,84 @@
         input.dispatchEvent(new page.Event('input', { bubbles: true }));
     }
 
-    function showMaxButton() {
-        for (const box of document.querySelectorAll('.station-print-quantity')) {
-            const existing = box.querySelector('[data-orefarer-max]');
-            if (!ui.autoMax) {
-                existing?.remove();
-                continue;
-            }
-            const input = box.querySelector('input[data-production-amount]');
-            if (existing || !input) continue;
-            const press = element('button', {
-                type: 'button',
-                className: 'secondary',
-                textContent: 'max',
+    /** 'print' or 'fabricate', from the name on the dialog. null for anything else, which has no lanes to split */
+    function dialogKind(box) {
+        const name = box.closest('dialog')?.getAttribute('aria-label')?.trim().toLowerCase();
+        const id = name && Object.keys(RECIPES).find((key) => words(key).toLowerCase() === name);
+        return { p: 'print', f: 'fabricate' }[RECIPES[id]?.[0]] ?? null;
+    }
+
+    /** What the quantity button says and does now: all you can make, or one lane's share of it */
+    function quantityButton(box) {
+        const kind = ui.lanes > 1 ? dialogKind(box) : null;
+        if (!kind) {
+            return {
+                label: 'max',
                 title:
                     'Added by the tracker. Fills in the most your stored ingredients and credits allow. ' +
                     'It does not queue anything.',
-            });
-            press.setAttribute('data-orefarer-max', '');
-            press.addEventListener('click', () => {
-                const most = mostMakeable(box.closest('.station-form'), figure(input.value));
-                // With nothing to work from, or not enough for one, the box is left as it is
-                if (most >= 1) typeInto(input, most);
-                else press.title = most === 0 ? 'Not enough for one.' : 'Enter a quantity of at least 1 first.';
-            });
-            box.append(press);
+                part: (most) => most,
+            };
         }
+        const free = freeLanes(kind);
+        return {
+            label: laneLabel(free),
+            title: laneTitle(free),
+            full: !free,
+            part: (most) => laneShare(most, free, 1),
+        };
+    }
+
+    function showMaxButton() {
+        for (const box of document.querySelectorAll('.station-print-quantity')) {
+            let press = box.querySelector('[data-orefarer-max]');
+            if (!ui.autoMax) {
+                press?.remove();
+                continue;
+            }
+            const input = box.querySelector('input[data-production-amount]');
+            if (!input) continue;
+            const now = quantityButton(box);
+            if (!press) {
+                press = element('button', { type: 'button', className: 'secondary' });
+                press.setAttribute('data-orefarer-max', '');
+                press.addEventListener('click', () => {
+                    const { full, part } = quantityButton(box);
+                    const most = mostMakeable(box.closest('.station-form'), figure(input.value));
+                    // With nothing to work from, or not enough for one, the box is left as it is
+                    if (most >= 1 && !full) typeInto(input, part(most));
+                    else if (!full) press.title = most === 0 ? 'Not enough for one.' : 'Enter a quantity of at least 1 first.';
+                });
+                box.append(press);
+                press.title = now.title;
+            }
+            // Only on a change, so that watching the page for changes does not set itself off
+            if (press.textContent !== now.label) {
+                press.textContent = now.label;
+                press.title = now.title;
+            }
+            if (press.disabled !== Boolean(now.full)) press.disabled = Boolean(now.full);
+        }
+    }
+
+    /** The same share on the refine dialog, for filling it in again after queuing a lane */
+    function showLaneButton(form, input, after) {
+        let press = form.querySelector('[data-orefarer-lanes]');
+        if (!ui.autoMax || !(ui.lanes > 1)) {
+            press?.remove();
+            return;
+        }
+        if (!press) {
+            press = element('button', { type: 'button', className: 'secondary' });
+            press.setAttribute('data-orefarer-lanes', '');
+            press.addEventListener('click', () => fillLaneShare(input));
+            after.after(press);
+        }
+        const free = freeLanes('refine');
+        const label = laneLabel(free);
+        if (press.textContent !== label) press.textContent = label;
+        if (press.title !== laneTitle(free)) press.title = laneTitle(free);
+        if (press.disabled !== !free) press.disabled = !free;
     }
 
     // ---- Buttons on the refine dialog that fill in enough ore for a job of a chosen length
@@ -5683,10 +5986,14 @@
             const existing = form?.querySelector('[data-orefarer-times]');
             if (!ui.autoMax) {
                 existing?.remove();
+                form?.querySelector('[data-orefarer-lanes]')?.remove();
                 continue;
             }
             const input = form?.querySelector('input[data-crafting-amount]');
-            if (existing) markRefineTimes(existing, input, form);
+            if (existing) {
+                markRefineTimes(existing, input, form);
+                showLaneButton(form, input, existing);
+            }
             if (existing || !input) continue;
             const buttons = REFINE_TIMES.map(([label]) => {
                 const press = element('button', { type: 'button', className: 'secondary', textContent: label });
@@ -5700,6 +6007,7 @@
             bar.style.cssText = 'display:flex;gap:4px';
             slider.after(bar);
             markRefineTimes(bar, input, form);
+            showLaneButton(form, input, bar);
         }
     }
 
@@ -5884,6 +6192,7 @@
             showHoverProfit();
             showMarketStock();
             showRefineTimes();
+            showProjectProfit();
         }).observe(document.body, {
             childList: true,
             subtree: true,
@@ -6021,6 +6330,7 @@
             showFillTimes();
             showTaskTimes();
             showTileProfit();
+            showProjectProfit();
             showMarketStock();
             showMaxButton();
             showRefineTimes();

@@ -11,12 +11,16 @@ production and what your asteroids hold, and helps plan mining, hauling and craf
 - **Stations:** services and storage.
 - **Drones:** how far out drones can haul nonstop.
 - **Craft:** materials, parts and total build time for an item you search for, and where to mine what you are short of,
-  counting your lasers, drones, hold and slingshots.
+  counting your lasers, drones, hold and slingshots. Where your hold fills first, it shows how long all of it takes:
+  by unloading and coming back, or by finishing somewhere that does not stop, whichever is quicker.
 - **Laser warning:** when you set off for something your fitted laser cannot mine, with where your spare is.
 - **Craft log:** the same for everything you have added, counting your stock once. ⚙ Settings chooses whether market goods ready to
   collect or listed for sale count as yours.
 - **Inventory:** everything it has seen that is yours, where it is, and what it would sell for.
-- **Now:** what has stopped or is about to, what is ready to collect, idle machines and open daily tasks.
+- **Now:** what has stopped or is about to, what is ready to collect, idle machines and open daily tasks. For a
+  task to post sell orders, how much yield to list and where, and the ore that takes.
+- **Projects:** under each payment on a project's needed tiles, what delivering one gains over selling its materials,
+  and per hour of making it.
 - **Market:** the game's product list shows how many of each you have at the station you are at and in your cargo.
 - **Profit:** what is worth making and selling, and whether to refine ore. Recipe tiles in a station's Printing and
   Fabricating pages show it too, with the time it takes to make one.
@@ -42,10 +46,11 @@ The tracker only knows what the game has shown it, so open stations and look aro
 ## What it does to the game
 
 It reads the messages the game receives and sends nothing to the game server. One optional setting,
-**Max and time buttons in the refine, print and fabricate dialogs** (under ⚙ Settings), is off by default. Turning it on
-lets the script press the refine dialog's max button for you, adds buttons there that type in enough ore for a job of
-30 minutes to 8 hours, and adds a max button that fills in the print or fabricate quantity when you press it. It never
-queues or submits, but it does operate the game, so use it at your own risk.
+**Fill in amounts in the refine, print and fabricate dialogs** (under ⚙ Settings), is off by default. Turning it on lets
+the script fill in the refine dialog when it opens, adds buttons there that type in enough ore for a job of 30 minutes
+to 8 hours, and adds a button that fills in the print or fabricate quantity when you press it. **Lanes to use** splits
+what you can make across your lanes that have no job yet, instead of filling in all of it. It never queues or submits,
+but it does operate the game, so use it at your own risk.
 
 ## Credits
 
