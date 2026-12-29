@@ -6,7 +6,8 @@ production and what your asteroids hold, and helps plan mining, hauling and craf
 - **Production:** jobs at each station and the time left.
 - **Asteroids:** deposits you have seen, sortable, with a map outline for the one you click. ∞ marks those your drones
   can keep up with nonstop (≈∞ if they nearly can, with how long it lasts; dim if you do not own the laser for it).
-  Alloy deposits are listed too, with their quality, without needing the alloy laser.
+  C/min is what one hold of a deposit earns for each minute of flying and mining, at the best buy order. Alloy deposits
+  are listed too, with their quality, without needing the alloy laser.
 - **Map:** an overview of what you have seen, which zooms out further than the game.
 - **Stations:** services and storage.
 - **Drones:** how far out drones can haul nonstop.
@@ -19,8 +20,11 @@ production and what your asteroids hold, and helps plan mining, hauling and craf
 - **Inventory:** everything it has seen that is yours, where it is, and what it would sell for.
 - **Now:** what has stopped or is about to, what is ready to collect, idle machines and open daily tasks. For a
   task to post sell orders, how much yield to list and where, and the ore that takes.
+- **Recipe cards:** for something made of parts, the total of each refined material it takes from scratch.
 - **Projects:** under each payment on a project's needed tiles, what delivering one gains over selling its materials,
   and per hour of making it.
+- **Buy orders:** under each one for ore or refined material, the credits per minute of flying out and mining it at
+  the best spot seen. ⚠ marks a spot not seen for over 12 hours.
 - **Market:** the game's product list shows how many of each you have at the station you are at and in your cargo.
 - **Profit:** what is worth making and selling, and whether to refine ore. Recipe tiles in a station's Printing and
   Fabricating pages show it too, with the time it takes to make one.

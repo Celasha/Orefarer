@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Orefarer Tracker
 // @namespace    orefarer-tools
-// @version      1.20.0
+// @version      1.21.0
 // @description  Tracks your production jobs and asteroid deposits, and plans drone hauling. Sends nothing to the game. Optionally presses max in the refine dialog (off by default).
 // @author       Celasha and Claude, thank you to Bromancing_Llama, creator of the Orefarer Tools wiki and calculators
 // @license      CC-BY-NC-SA-4.0
@@ -21,7 +21,7 @@
 (function () {
     'use strict';
 
-    const VERSION = '1.20.0'; // Shown under Settings. Keep the same as @version above
+    const VERSION = '1.21.0'; // Shown under Settings. Keep the same as @version above
     const DATA_KEY = 'orefarerTracker.data';
     const UI_KEY = 'orefarerTracker.ui';
     const SERVICES = { refiners: 'Refine', '3d_printers': 'Print', factories: 'Fabricate' };
@@ -2152,12 +2152,51 @@
         }
     }
 
+    /**
+     * A box on a recipe card totalling the refined materials of the whole thing, parts and all. Left off where the
+     * recipe takes materials only, as the card's own list already says it.
+     */
+    function showCoreTotals(card, id) {
+        let box = card.querySelector('[data-orefarer-core]');
+        if (!id || !Object.keys(RECIPES[id][2]).some((input) => RECIPES[input])) {
+            box?.remove();
+            return;
+        }
+        const { materials } = breakdown(id, jobSpeeds());
+        const lines = Object.entries(materials).map(([material, needed]) => {
+            const parts = Object.entries(REFINED_FROM[material] ?? {}).map(
+                ([input, each]) => `${amount(each * needed)} ${words(input)}`
+            );
+            return `${words(material)} · ${amount(needed)} m³` + (parts.length ? ` (from ${parts.join(', ')})` : '');
+        });
+        const text = ['Materials in all, parts included:', ...lines].join('\n');
+        if (!box) {
+            box = element('div');
+            box.setAttribute('data-orefarer-core', '');
+            box.style.cssText =
+                'white-space:pre-line;border:1px solid rgba(255,255,255,.25);border-radius:3px;padding:6px 8px;margin-top:6px';
+            // Above the profit lines, if those are already there
+            const profit = card.querySelector(':scope > [data-orefarer-note]');
+            if (profit) profit.before(box);
+            else card.append(box);
+        }
+        if (box.textContent !== text) box.textContent = text;
+    }
+
     /** Profit on the card that opens over a recipe tile, after the station's fee shown there */
     function showHoverProfit() {
         for (const card of document.querySelectorAll('.station-recipe-hover')) {
             if (data.prices) showIngredientCosts(card);
-            const title = card.querySelector('strong')?.textContent.trim().split(' · ')[0].toLowerCase();
+            // The name, without the tier badge the game puts in front of it
+            const title = [...(card.querySelector('strong')?.childNodes ?? [])]
+                .filter((node) => !node.classList?.contains('material-symbol'))
+                .map((node) => node.textContent)
+                .join('')
+                .trim()
+                .split(' · ')[0]
+                .toLowerCase();
             const id = Object.keys(RECIPES).find((recipe) => words(recipe).toLowerCase() === title);
+            showCoreTotals(card, id);
             if (!id || !data.prices) continue;
             const worth = valuation(id);
             const feeLine = [...card.querySelectorAll('li')].find((line) => line.textContent.startsWith('Fee'));
@@ -2315,6 +2354,94 @@
         lines.push('Leaves out standing, fuel, travel, fees, and time spent mining or refining. Estimated by the tracker.');
         const text = profit === null ? '–' : `${gain(profit)}${hour === null ? '' : `\n${gain(hour)}/h`}`;
         return { text, title: lines.join('\n'), profit };
+    }
+
+    // ---- What mining to fill each buy order would earn, on the market's order book
+
+    const buyRates = new Map(); // "material|amount" -> { at, found }. Working one out goes through every asteroid
+
+    /**
+     * The best spot seen for mining an amount to sell, by credits for each minute of flying there and mining it,
+     * from where you are now. A spot that gets the whole amount is preferred to one that stops short.
+     */
+    function bestSpot(material, wanted) {
+        const key = `${material}|${wanted}`;
+        const known = buyRates.get(key);
+        if (known && serverNow() - known.at < 10) return known.found;
+        const drones = fleetStats();
+        const spares = sparedLasers();
+        const spots = Object.values(data.asteroids).flatMap((asteroid) =>
+            asteroid.deposits
+                .filter((deposit) => deposit.material.replace(/ /g, '_') === material && deposit.mass >= MIN_MASS)
+                .flatMap((deposit) => {
+                    const way = supply(
+                        {
+                            ...deposit,
+                            x: asteroid.x,
+                            y: asteroid.y,
+                            asteroidId: asteroid.id,
+                            distance: distanceTo(asteroid),
+                        },
+                        wanted,
+                        drones,
+                        spares
+                    );
+                    if (!way) return [];
+                    const whole = way.runs === 1 ? way.total : finishByHauling(way)?.seconds;
+                    // Short of the whole, only what you have when mining stops counts
+                    const seconds = whole ?? way.fly + way.stop.seconds;
+                    const got = whole ? wanted : wanted * (way.stop.seconds / way.mine);
+                    return seconds > 0 ? [{ way, seconds, got, whole: Boolean(whole), seenAt: asteroid.seenAt }] : [];
+                })
+        );
+        const [found = null] = spots.sort((a, b) => b.whole - a.whole || b.got / b.seconds - a.got / a.seconds);
+        buyRates.set(key, { at: serverNow(), found });
+        return found;
+    }
+
+    /** Adds "C/min" and the asteroid's age under each buy order for ore or refined material */
+    function showBuyRates() {
+        const rows = document.querySelectorAll('.offer-book.market-buy button.offer-line');
+        for (const row of rows) {
+            const [, name, price, available] =
+                /^Prepare sale of (.+?) at ([\d.,]+) credits.*?, ([\d.,]+) available/.exec(
+                    row.getAttribute('aria-label') ?? ''
+                ) ?? [];
+            const plain = name?.toLowerCase().replace(/ ore$/, '').replace(/ /g, '_');
+            const material = plain === 'ice' ? 'water' : plain;
+            const wanted = figure(available ?? '');
+            const spot =
+                data.mining && LASER_ORES.concat('water').includes(material) && wanted > 0
+                    ? bestSpot(material, wanted)
+                    : null;
+            let text = '';
+            let title = '';
+            let stale = false;
+            if (spot) {
+                const { way, seconds, got, whole } = spot;
+                const each = figure(price);
+                const age = lastSeen(spot.seenAt);
+                stale = age.stale;
+                const { x, y, quality } = way.deposit;
+                // The age is in the tooltip. A mark, and the colour, say when it is old enough to doubt
+                text = `${whole ? '' : 'part · '}${credits((got * each) / (seconds / 60))} C/min${stale ? ' ⚠' : ''}`;
+                title = [
+                    `Mining for this order: ${credits(got * each)} C for ${duration(seconds)}.`,
+                    `Best spot seen: ${x}, ${y} at ${(quality * 100).toFixed(1)}%, from where you are now.`,
+                    whole
+                        ? way.runs === 1
+                            ? 'Gets the whole amount in one go.'
+                            : 'Includes going to unload and coming back when your hold fills.'
+                        : `Mining stops when ${way.stop.reason}, so this is only ${amount(got)} of the ${amount(wanted)} m³.`,
+                    ...(way.setup.fitted ? [] : ['You would need to fit your laser for it first.']),
+                    `Asteroid last seen ${age.text}.${stale ? ` ${STALE_NOTE}` : ''}`,
+                    'Before fees, fuel and refining time. Ore you already hold is not counted. Estimated by the tracker.',
+                ].join('\n');
+            }
+            note(row, text, title, 'grid-column:1/-1;text-align:right;font-size:11px;white-space:nowrap;cursor:help');
+            const added = row.querySelector(':scope > [data-orefarer-note]');
+            if (added) added.style.color = stale ? '#ffd98a' : '#8b95a5';
+        }
     }
 
     // ---------------------------------------------------------------- Map
@@ -2691,6 +2818,7 @@
         .status { padding: 2px 6px 4px; border-bottom: 1px solid #2b313b; }
         .muted { color: #8d98a6; font-weight: normal; }
         .ready { color: #6fdc8c; font-weight: bold; }
+        .stale { color: #ffd98a; }
         .outline { position: fixed; z-index: 2147483645; box-sizing: border-box; border: 4px solid #ffd54a;
             pointer-events: none; }
         [hidden] { display: none !important; }
@@ -3906,6 +4034,7 @@
                     y: asteroid.y,
                     asteroidId: asteroid.id,
                     distance: distanceTo(asteroid),
+                    seenAt: asteroid.seenAt,
                 }))
         );
         if (!found.length) return only('No deposit seen yet');
@@ -3987,7 +4116,26 @@
         ['carry', 'Drones carry'],
         ['drop', 'Drop-off'],
         ['stops', 'Stops early?'],
+        ['seen', 'Last seen'],
     ];
+
+    const STALE = 12 * 3600; // Past this, what was on an asteroid may well have changed
+
+    /** How long since the game last sent an asteroid, to the hour, and whether that is long enough to doubt it */
+    function lastSeen(seenAt) {
+        const age = serverNow() - seenAt;
+        const hours = Math.floor(age / 3600);
+        const text = hours < 1 ? '<1h ago' : hours < 48 ? `${hours}h ago` : `${Math.floor(hours / 24)}d ago`;
+        return { text, stale: age > STALE };
+    }
+
+    const STALE_NOTE =
+        'Not seen for over 12 hours: others may have mined it, or it may be gone. Fly near it to see it again.';
+
+    function seenCell(seenAt) {
+        const { text, stale } = lastSeen(seenAt);
+        return stale ? mark(`⚠ ${text}`, STALE_NOTE, 'explained stale') : text;
+    }
 
     /** The spots side by side, one column each, then what to do first */
     function comparison(cards) {
@@ -3997,6 +4145,7 @@
                 card.note ? mark(` ${card.note.toLowerCase()}`, card.why, 'muted') : '',
             ])
         );
+        for (const card of cards) card.seen = card.deposit.seenAt ? seenCell(card.deposit.seenAt) : undefined;
         // A row no spot has anything for is left out
         const body = CARD_ROWS.filter(([key]) => cards.some((card) => card[key] !== undefined)).map(([key, label]) =>
             element(
@@ -5154,12 +5303,31 @@
         const reach = side / 2 - 6;
         return [[0, 0], [-1, -1], [1, -1], [-1, 1], [1, 1]].some(([dx, dy]) => {
             const top = page.document.elementFromPoint(x + dx * reach, y + dy * reach);
-            return Boolean(top) && !top.closest('.map-viewport');
+            return Boolean(top) && (!top.closest('.map-viewport') || Boolean(top.closest(OVER_MAP)));
         });
     }
 
+    // The game's notices and boxes that sit on its map
+    const OVER_MAP = '.level-notice, .map-hud';
+
+    /**
+     * A clip that leaves those out of our drawing. Layers cannot do it: the game keeps them inside its map's own
+     * stacking group, so anything of ours outside it is painted over them.
+     */
+    function mapHoles(box) {
+        const holes = [...page.document.querySelectorAll(OVER_MAP)].flatMap((node) => {
+            const { left, top, width, height } = node.getBoundingClientRect();
+            if (!(width > 0 && height > 0)) return [];
+            const [x, y] = [left - box.left, top - box.top].map(Math.round);
+            return [`M${x} ${y}h${Math.round(width)}v${Math.round(height)}h${-Math.round(width)}Z`];
+        });
+        if (!holes.length) return '';
+        return `path(evenodd, "M0 0H${Math.ceil(box.width)}V${Math.ceil(box.height)}H0Z${holes.join('')}")`;
+    }
+
     // ---- Hotspot names and the flight limit, drawn over the game's map
-    // The game's map sits in layer 0 and its windows in 40 and up, so layer 10 is over the map and under them
+    // The game's map sits in layer 0 and its windows in 40 and up, so layer 10 is over the map and under them.
+    // What the game puts on the map itself is cut out: see mapHoles
 
     const FLIGHT_LIMIT = { 1: 50, 2: 75, 3: 100, 4: 100 }; // Longest single flight by ship tier, as the game has it
     let overlay = null; // { frame, range, edge, labels, goal }
@@ -5269,6 +5437,8 @@
             height: `${box.height}px`,
         });
         frame.hidden = false;
+        const clip = mapHoles(box);
+        if (frame.style.clipPath !== clip) frame.style.clipPath = clip;
         // Where a tile's middle is, measured from the map's top left corner
         const spot = (point) => ({
             x: box.width / 2 + (offset.x + (point.x - center.x) * size) * scale,
@@ -5449,6 +5619,51 @@
             cargo
                 ? (Math.min(cargo, entry.mass) * entry.quality).toFixed(1)
                 : unknown('Your cargo size has not been seen yet');
+        // Credits for each minute of flying there and mining one hold of it, sold to the best buy order
+        const lasers = new Map(); // Material -> your best laser's rate for it, fitted or not
+        const earnings = new Map(
+            rows.map((entry) => {
+                const material = entry.material.replace(/ /g, '_');
+                if (entry.recipe) return [entry, { why: 'Not worked out for alloys.' }];
+                if (!(cargo > 0) || !(data.mining?.flightSeconds > 0)) {
+                    return [entry, { why: 'Your ship has not been seen yet.' }];
+                }
+                if (!lasers.has(material)) lasers.set(material, ownRate(material));
+                const rate = lasers.get(material);
+                if (!(rate > 0)) return [entry, { why: `No ${words(material)} laser of yours has been seen.` }];
+                // Ore is priced by what it refines into, so both kinds of order are per m³ of the same thing
+                const [best] = ['raw', 'refined']
+                    .map((kind) => ({ kind, price: priceOf(`${kind}:${material}`, 'buy') }))
+                    .filter((offer) => offer.price !== null)
+                    .sort((a, b) => b.price - a.price);
+                if (!best) return [entry, { why: `No buy order seen for ${words(material)}. Open the market in the game.` }];
+                const ore = Math.min(cargo, entry.mass);
+                const fly = entry.distance > 0 ? travel(data.position, entry).seconds : 0;
+                const seconds = fly + ore / rate;
+                const value = ore * entry.quality * best.price;
+                return [entry, { ...best, material, fly, seconds, value, perMinute: value / (seconds / 60) }];
+            })
+        );
+        const earningCell = (entry) => {
+            const found = earnings.get(entry);
+            if (found.why) return element('span', { className: 'explained muted', textContent: '–', title: found.why });
+            const top = topOrder(`${found.kind}:${found.material}`, 'buy');
+            const sold = found.kind === 'raw' ? 'raw ore' : 'refined';
+            return element('span', {
+                className: 'explained',
+                textContent: credits(found.perMinute),
+                title: [
+                    `${credits(found.value)} C for one hold, sold as ${sold} at ${found.price.toLocaleString()} C per m³, ` +
+                        'the best buy order.',
+                    `${duration(found.fly)} flying from where you are now, then ${duration(found.seconds - found.fly)} mining.`,
+                    top
+                        ? `That order was for ${amount(top.quantity)} m³ when its book was seen, ${duration(top.age)} ago.`
+                        : 'How much that order is for is not known; it may be less than a hold.',
+                    `Prices ${duration(serverNow() - data.pricesAt)} old.`,
+                    'Before fees, fuel and refining time. Estimated by the tracker.',
+                ].join('\n'),
+            });
+        };
         const nearest = (a, b) => (a.distance ?? 0) - (b.distance ?? 0) || b.quality - a.quality;
         const refined = (entry) => (cargo ? Math.min(cargo, entry.mass) * entry.quality : 0);
         // Each column's order on the first click. A second click reverses it.
@@ -5463,6 +5678,10 @@
             distance: { arrow: '▲', order: nearest },
             flight: { arrow: '▲', order: nearest },
             yield: { arrow: '▼', order: (a, b) => refined(b) - refined(a) },
+            rate: {
+                arrow: '▼',
+                order: (a, b) => (earnings.get(b).perMinute ?? -1) - (earnings.get(a).perMinute ?? -1),
+            },
             seen: { arrow: '▲', order: (a, b) => b.seenAt - a.seenAt },
         };
         // Each level only settles what the levels before it leave level. Earlier versions saved just one
@@ -5497,11 +5716,12 @@
                 distanceCell(entry.distance),
                 flightCell(entry.distance),
                 yielded(entry),
+                earningCell(entry),
                 ageCell(entry.seenAt),
             ]);
             if (!option || !openDeposits.has(depositKey(entry))) return [main];
             const figures = nonstopFigures(entry, drones, option).map((textContent) => element('div', { textContent }));
-            return [main, element('tr', {}, [element('td', { colSpan: 8, className: 'muted' }, figures)])];
+            return [main, element('tr', {}, [element('td', { colSpan: 9, className: 'muted' }, figures)])];
         });
         const heading = (key, text, explanation) => {
             const level = sorts.findIndex((sort) => sort.key === key);
@@ -5526,6 +5746,11 @@
             heading('distance', 'Dist', 'Distance from where you are now'),
             heading('flight', 'Flight', 'Flying time from where you are now with your current engine'),
             heading('yield', 'Yield', `Refined m³ from filling an empty hold (${cargo ?? '?'} m³) with this ore`),
+            heading(
+                'rate',
+                'C/min',
+                'Credits a minute: flying there and mining one hold, sold to the best buy order, raw or refined'
+            ),
             heading('seen', 'Seen', 'How long since the game last sent this asteroid'),
         ];
         const content = [table(headings, shown)];
@@ -6193,6 +6418,7 @@
             showMarketStock();
             showRefineTimes();
             showProjectProfit();
+            showBuyRates();
         }).observe(document.body, {
             childList: true,
             subtree: true,
@@ -6331,6 +6557,7 @@
             showTaskTimes();
             showTileProfit();
             showProjectProfit();
+            showBuyRates();
             showMarketStock();
             showMaxButton();
             showRefineTimes();
