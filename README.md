@@ -16,6 +16,7 @@ production and what your asteroids hold, and helps plan mining, hauling and craf
 - **Craft log:** the same for everything you have added, counting your stock once. ⚙ Settings chooses whether market goods ready to
   collect or listed for sale count as yours.
 - **Inventory:** everything it has seen that is yours, where it is, and what it would sell for.
+- **Now:** what has stopped or is about to, what is ready to collect, idle machines and open daily tasks.
 - **Market:** the game's product list shows how many of each you have at the station you are at and in your cargo.
 - **Profit:** what is worth making and selling, and whether to refine ore. Recipe tiles in a station's Printing and
   Fabricating pages show it too, with the time it takes to make one.
@@ -40,9 +41,10 @@ The tracker only knows what the game has shown it, so open stations and look aro
 ## What it does to the game
 
 It reads the messages the game receives and sends nothing to the game server. One optional setting,
-**Max in the refine, print and fabricate dialogs** (under ⚙ Settings), is off by default. Turning it on lets the
-script press the refine dialog's max button for you, and adds a max button that fills in the print or fabricate
-quantity when you press it. It never queues or submits, but it does operate the game, so use it at your own risk.
+**Max and time buttons in the refine, print and fabricate dialogs** (under ⚙ Settings), is off by default. Turning it on
+lets the script press the refine dialog's max button for you, adds buttons there that type in enough ore for a job of
+30 minutes to 8 hours, and adds a max button that fills in the print or fabricate quantity when you press it. It never
+queues or submits, but it does operate the game, so use it at your own risk.
 
 ## Credits
 

@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Orefarer Tracker
 // @namespace    orefarer-tools
-// @version      1.17.0
+// @version      1.18.0
 // @description  Tracks your production jobs and asteroid deposits, and plans drone hauling. Sends nothing to the game. Optionally presses max in the refine dialog (off by default).
 // @author       Celasha and Claude, thank you to Bromancing_Llama, creator of the Orefarer Tools wiki and calculators
 // @license      CC-BY-NC-SA-4.0
@@ -21,7 +21,7 @@
 (function () {
     'use strict';
 
-    const VERSION = '1.17.0'; // Shown under Settings. Keep the same as @version above
+    const VERSION = '1.18.0'; // Shown under Settings. Keep the same as @version above
     const DATA_KEY = 'orefarerTracker.data';
     const UI_KEY = 'orefarerTracker.ui';
     const SERVICES = { refiners: 'Refine', '3d_printers': 'Print', factories: 'Fabricate' };
@@ -403,7 +403,7 @@
         known.name = station.name ?? known.name;
         known.x = station.x ?? known.x;
         known.y = station.y ?? known.y;
-        for (const key of ['faction', 'specialty', 'machines', 'phase']) {
+        for (const key of ['faction', 'specialty', 'machines', 'phase', 'jobCount', 'stationType']) {
             if (station[key] !== undefined) known[key] = station[key];
         }
         return known;
@@ -411,6 +411,7 @@
 
     function saveJob(job, stationId) {
         if (!job?.id || !data.selfId || job.guestId !== data.selfId) return;
+        if (data.stations[stationId]) data.stations[stationId].used = true; // You have had a job here
         data.jobs[job.id] = {
             id: job.id,
             stationId,
@@ -673,8 +674,19 @@
         if (Number.isFinite(position?.x) && Number.isFinite(position?.y)) {
             data.position = { x: position.x, y: position.y };
         }
+        if (Array.isArray(self.dailyTasks?.tasks)) {
+            data.daily = {
+                resetsAt: self.dailyTasks.resetsAt,
+                tasks: self.dailyTasks.tasks.map(({ type, target, progress, materialId }) => ({
+                    type,
+                    target,
+                    progress,
+                    materialId,
+                })),
+            };
+        }
         if (!self.talentMultipliers || !Array.isArray(self.laser)) return;
-        const { mining, droneSpeed, droneCapacity, droneFuel, printingSpeed, fabricationSpeed, shipyardSpeed } =
+        const { mining, droneSpeed, droneCapacity, droneFuel, printingSpeed, fabricationSpeed, shipyardSpeed, refiningSpeed } =
             self.talentMultipliers;
         const owned = {};
         for (const drone of self.drones ?? []) {
@@ -689,7 +701,7 @@
             lasers: self.laser.filter(Boolean).map(({ name, rate, materials, power }) => ({ name, rate, materials, power })),
             material: self.mining?.materialId ?? null,
             asteroidId: self.mining?.asteroidId ?? null,
-            multipliers: { mining, droneSpeed, droneCapacity, droneFuel, printingSpeed, fabricationSpeed, shipyardSpeed },
+            multipliers: { mining, droneSpeed, droneCapacity, droneFuel, printingSpeed, fabricationSpeed, shipyardSpeed, refiningSpeed },
             shipTier: self.shipTier,
             miningLevel: self.experience?.levels?.mining ?? 1,
             // Lasers fitted to your other ships
@@ -2694,12 +2706,194 @@
             element('h4', { textContent: 'Game dialogs' }),
             setting(
                 'autoMax',
-                'Max in the refine, print and fabricate dialogs',
-                "Presses the refine dialog's own max button when it opens, and adds a max button to print and fabricate. " +
-                    'It never queues or submits. This operates the game, so it goes beyond a read-only script: use it at your own risk.'
+                'Max and time buttons in the refine, print and fabricate dialogs',
+                "Presses the refine dialog's own max button when it opens, and adds time buttons under it that type in " +
+                    'the ore for a job of that length. Adds a max button to print and fabricate. It never queues or submits. This operates the game, so it goes beyond a read-only script: use it at your own risk.'
             ),
             element('p', { className: 'muted small', textContent: `Orefarer Tracker ${VERSION}` }),
         ];
+    }
+
+    // ---------------------------------------------------------------- Now: what wants doing
+
+    const SOON = 3600; // Seconds within which something about to stop your mining is worth saying
+
+    // The game's own daily tasks, in short. %n is the target, %m the material
+    const TASKS = {
+        mine: 'Mine %n m³ of %m',
+        refine: 'Refine %n m³ of %m and collect it',
+        alloy: 'Produce and collect %n m³ of %m',
+        liquid_fuel: 'Produce and collect %n m³ of %m',
+        print: 'Print and collect %n components',
+        buy_order: 'Post buy orders for %n m³ of refined materials',
+        buy_ore: 'Post buy orders for %n m³ of ore yield',
+        sell_ore: 'Post sell orders for %n m³ of %m yield',
+        sell_printed: 'Post a sell order for a printed component',
+        slingshot: 'Complete a slingshot trip',
+        asteroids: 'Discover %n asteroids',
+        asteroid_ages: 'Scan the ages of %n asteroids',
+        coordinates: 'Survey %n new or outdated coordinates',
+        stations: 'Dock at %n different stations',
+        drone: 'Deliver %n m³ of ore by drone',
+        porter: 'Ship %n m³ with a Porter or Boomerang',
+        boomerang: 'Deliver %n m³ to a project with a Boomerang',
+        project: 'Contribute %n m³ to communal projects',
+        contract: 'Complete %n Directorate contracts',
+        chat: 'Send a chat message',
+    };
+
+    const taskText = ({ type, target, materialId }) =>
+        (TASKS[type] ?? words(type ?? 'task'))
+            .replace('%n', Number(target).toLocaleString())
+            .replace('%m', materialId ? words(materialId) : 'material');
+
+    // Why the game says a drone is waiting, other than for a full load
+    const STUCK = { fuel: 'no fuel', ore: 'nothing for it to carry', range: 'too far', storage: 'storage is full' };
+
+    const NOW_GROUPS = [
+        ['needs', 'Needs you', 'Something has stopped, or will within the hour.'],
+        ['collect', 'Ready to collect', 'Finished and waiting for you.'],
+        ['could', 'Could be doing', 'Nothing is wrong: machines with no work, and daily tasks still open.'],
+    ];
+
+    /**
+     * Everything that wants doing, from what the tracker last saw.
+     * @returns {{group: string, what: string, title?: string, station?: object, point?: object, seen?: number}[]}
+     */
+    function nowItems() {
+        const items = [];
+        const mining = data.mining;
+        const now = serverNow();
+        const here = data.position && !destination() ? data.position : null;
+
+        if (mining?.paused) {
+            items.push({
+                group: 'needs',
+                what: 'Mining has stopped: no room in your hold',
+                title: 'It does not start again by itself. Make room, then start mining.',
+                point: here,
+            });
+        }
+        const stuck = (mining?.drones ?? []).filter(
+            (drone) => drone.enabled && drone.state === 'docked' && drone.waitReason && drone.waitReason !== 'cargo'
+        );
+        for (const reason of new Set(stuck.map((drone) => drone.waitReason))) {
+            const count = stuck.filter((drone) => drone.waitReason === reason).length;
+            items.push({
+                group: 'needs',
+                what: `${count} drone${count > 1 ? 's are' : ' is'} not leaving: ${STUCK[reason] ?? reason}`,
+                point: here,
+            });
+        }
+        for (const cause of (mining && miningOutlook()?.causes) || []) {
+            if (!(cause.stops > 0 && cause.stops < SOON)) continue;
+            items.push({
+                group: 'needs',
+                what: `${cause.name} in ~${duration(cause.stops)}`,
+                key: cause.name, // The time changes every second, which is no reason to rebuild
+                title: `${cause.detail}. Mining stops then and does not start again by itself.`,
+                point: here,
+            });
+        }
+
+        const jobs = Object.values(data.jobs);
+        for (const [id, station] of Object.entries(data.stations)) {
+            const mine = jobs.filter((job) => job.stationId === id);
+            const done = mine.filter((job) => job.completesAt !== null && job.completesAt <= now);
+            if (done.length) {
+                const named = [...new Set(done.map((job) => words(job.itemId)))];
+                items.push({
+                    group: 'collect',
+                    what: `${done.length} finished job${done.length > 1 ? 's' : ''}: ${named.join(', ')}`,
+                    station,
+                    seen: station.checkedAt,
+                });
+            }
+            if (station.ready?.length) {
+                const named = [...new Set(station.ready.map((item) => words(item.id)))];
+                items.push({
+                    group: 'collect',
+                    what: `Market deliveries: ${named.join(', ')}`,
+                    station,
+                    seen: station.marketAt,
+                });
+            }
+            // Idle is only claimed where you work, and where every job the game counts is on record
+            if (!station.used || !station.checkedAt || station.jobCount > mine.length) continue;
+            for (const machine of station.machines ?? []) {
+                const service = SERVICES[machine];
+                if (!service) continue;
+                const busy = mine.some(
+                    (job) => job.kind === service.toLowerCase() && !(job.completesAt !== null && job.completesAt <= now)
+                );
+                if (busy) continue;
+                items.push({
+                    group: 'could',
+                    what: `${service}: nothing of yours running`,
+                    title: 'As of your last visit. Jobs you started since would not be known here.',
+                    station,
+                    seen: station.checkedAt,
+                });
+            }
+        }
+
+        if (data.daily?.resetsAt > now) {
+            for (const task of data.daily.tasks) {
+                if (!(task.progress < task.target)) continue;
+                items.push({
+                    group: 'could',
+                    what: `Daily: ${taskText(task)} (${+Number(task.progress).toFixed(1)}/${task.target})`,
+                });
+            }
+        }
+        return items;
+    }
+
+    function nowContent() {
+        const items = nowItems();
+        const content = [];
+        for (const [group, heading, title] of NOW_GROUPS) {
+            const listed = items.filter((item) => item.group === group);
+            if (!listed.length) continue;
+            const rows = listed.map((item) => {
+                const point = item.station?.x !== undefined ? item.station : item.point;
+                const distance = point ? distanceTo(point) : null;
+                const where = point
+                    ? element('span', {}, [item.station?.name ? `${item.station.name} ` : '', coordinates(point)])
+                    : '';
+                return row([
+                    item.title
+                        ? element('span', { className: 'explained', textContent: item.what, title: item.title })
+                        : item.what,
+                    where,
+                    distance > 0 ? duration(travel(data.position, point).seconds) : distance === 0 ? 'here' : '',
+                    item.seen ? ageCell(item.seen) : '',
+                ]);
+            });
+            content.push(
+                element('h4', {}, [element('span', { className: 'explained', textContent: heading, title })]),
+                table(['What', 'Where', ['Flight', 'From where you are now'], ['Seen', 'How old this is']], rows)
+            );
+        }
+        if (data.daily?.resetsAt > serverNow()) {
+            content.push(
+                timed('p', (node) => {
+                    node.className = 'muted';
+                    node.textContent = `Daily tasks reset in ${duration(Math.max(0, data.daily.resetsAt - serverNow()))}.`;
+                })
+            );
+        }
+        return content.length ? content : [element('p', { textContent: 'Nothing needs you.' })];
+    }
+
+    /** The tab says how many things are stopped or waiting */
+    function showNowCount() {
+        if (!view) return;
+        const count = nowItems().filter((item) => item.group !== 'could').length;
+        const button = view.tabs.now;
+        const text = count ? `Now (${count})` : 'Now';
+        if (button.textContent !== text) button.textContent = text;
+        button.title = count ? `${count} thing${count > 1 ? 's' : ''} stopped or ready to collect` : 'What wants doing';
     }
 
     function productionContent() {
@@ -4907,7 +5101,7 @@
         view.grip.hidden = ui.collapsed;
         applySize();
         view.body.hidden = ui.collapsed;
-        const content = { production: productionContent, asteroids: asteroidContent, stations: stationContent, drones: droneContent, craft: craftContent, skills: skillsContent, log: logContent, settings: settingsContent, inventory: inventoryContent, ships: shipsContent, profit: profitContent, map: mapContent };
+        const content = { now: nowContent, production: productionContent, asteroids: asteroidContent, stations: stationContent, drones: droneContent, craft: craftContent, skills: skillsContent, log: logContent, settings: settingsContent, inventory: inventoryContent, ships: shipsContent, profit: profitContent, map: mapContent };
         redrawMap = null;
         view.body.replaceChildren(...(content[ui.tab] ?? productionContent)());
         const { host } = view;
@@ -4923,6 +5117,7 @@
         // Only what the open tab shows, so that mining updates do not take focus from the drone inputs.
         // Rounded so that routine mining and clock updates do not rebuild the table every time.
         const shownData = {
+            now: ui.tab === 'now' && [nowItems().map((item) => [item.key ?? item.what, item.station?.name]), data.position],
             production: [data.jobs, data.mining?.ships],
             inventory: [
                 data.jobs,
@@ -5165,6 +5360,110 @@
         }
     }
 
+    // ---- Buttons on the refine dialog that fill in enough ore for a job of a chosen length
+
+    const REFINE_TIMES = [
+        ['30m', 1800],
+        ['1h', 3600],
+        ['1h 30m', 5400],
+        ['2h', 7200],
+        ['4h', 14400],
+        ['8h', 28800],
+    ];
+
+    /** Seconds from the game's own "1d 2h 3m 4s", or null */
+    function secondsIn(text) {
+        const parts = [...String(text).matchAll(/([\d.]+)\s*([dhms])/g)];
+        if (!parts.length) return null;
+        return parts.reduce((sum, [, value, unit]) => sum + Number(value) * { d: 86400, h: 3600, m: 60, s: 1 }[unit], 0);
+    }
+
+    /** A first reckoning of the m³ to refine in that long: 10 s a m³, 5 for ice, 30 a m³ of alloy made */
+    function refineAmountFor(seconds, material) {
+        const each = material === 'water' || material === 'ice' ? 5 : REFINED_FROM[material] ? 30 : 10;
+        // Specialised outposts refine in half the time
+        const factor = stationHere()?.stationType === 'outpost' ? 0.5 : 1;
+        return (seconds * (data.mining?.multipliers?.refiningSpeed ?? 1)) / (each * factor);
+    }
+
+    const refineMaterial = (input) =>
+        input.closest('dialog')?.getAttribute('aria-label')?.trim().toLowerCase().replace(/ /g, '_');
+
+    /** The most the dialog's slider goes to, which is what your stored ore allows */
+    function refineMost(form) {
+        const max = form?.querySelector('.station-amount-slider input[type="range"]')?.getAttribute('max');
+        return max === null || max === undefined ? Infinity : Number(max);
+    }
+
+    function fillForTime(input, seconds) {
+        const form = input.closest('.station-form');
+        const material = refineMaterial(input);
+        const most = refineMost(form);
+        const fit = (value) => Math.min(most, Math.floor(value * 100) / 100);
+        const amount = fit(refineAmountFor(seconds, material));
+        typeInto(input, amount);
+        // Then go by the job time the game shows, which knows of any bonus the reckoning does not
+        setTimeout(() => {
+            const row = [...form.querySelectorAll('.data-row')].find(
+                (line) => line.querySelector('span')?.textContent === 'Job time'
+            );
+            const shown = secondsIn(row?.querySelector('strong')?.textContent ?? '');
+            if (!shown || Math.abs(shown - seconds) <= seconds * 0.01) return;
+            const better = fit((amount * seconds) / shown);
+            if (better !== amount) typeInto(input, better);
+        }, 200);
+    }
+
+    /** Greys out the lengths your stored ore cannot fill. The amount stored can change while the dialog is open */
+    function markRefineTimes(bar, input, form) {
+        const material = refineMaterial(input);
+        const most = refineMost(form);
+        [...bar.children].forEach((press, index) => {
+            const [label, seconds] = REFINE_TIMES[index];
+            const needed = Math.floor(refineAmountFor(seconds, material) * 100) / 100;
+            const short = needed > most;
+            const title = short
+                ? `Added by the tracker. Not enough ore: ${label} takes about ${needed.toLocaleString()} m³, and you ` +
+                  `have ${most.toLocaleString()} m³ stored.`
+                : `Added by the tracker. Fills in the ore that takes about ${label} to refine here, ` +
+                  `${needed.toLocaleString()} m³. It does not queue anything.`;
+            // Only on a change, so that watching the page for changes does not set itself off
+            if (press.disabled !== short) press.disabled = short;
+            const look = short ? '0.35' : '';
+            if (press.style.opacity !== look) {
+                press.style.opacity = look;
+                press.style.cursor = short ? 'not-allowed' : '';
+            }
+            if (press.title !== title) press.title = title;
+        });
+    }
+
+    function showRefineTimes() {
+        for (const slider of document.querySelectorAll('.station-amount-slider')) {
+            const form = slider.closest('.station-form');
+            const existing = form?.querySelector('[data-orefarer-times]');
+            if (!ui.autoMax) {
+                existing?.remove();
+                continue;
+            }
+            const input = form?.querySelector('input[data-crafting-amount]');
+            if (existing) markRefineTimes(existing, input, form);
+            if (existing || !input) continue;
+            const buttons = REFINE_TIMES.map(([label]) => {
+                const press = element('button', { type: 'button', className: 'secondary', textContent: label });
+                press.style.cssText = 'flex:1;min-width:0;padding:2px 4px';
+                const [, seconds] = REFINE_TIMES.find(([name]) => name === label);
+                press.addEventListener('click', () => fillForTime(input, seconds));
+                return press;
+            });
+            const bar = element('div', {}, buttons);
+            bar.setAttribute('data-orefarer-times', '');
+            bar.style.cssText = 'display:flex;gap:4px';
+            slider.after(bar);
+            markRefineTimes(bar, input, form);
+        }
+    }
+
     // ---------------------------------------------------------------- Time to fill, on the ship's cargo tiles
     // Adds text to the Inventory screen. Amounts are read from the tiles, so the times match what they show.
 
@@ -5315,6 +5614,7 @@
         new MutationObserver(() => {
             showHoverProfit();
             showMarketStock();
+            showRefineTimes();
         }).observe(document.body, {
             childList: true,
             subtree: true,
@@ -5334,6 +5634,7 @@
         const logTab = button('Craft log', () => setUi({ tab: 'log', collapsed: false }));
         const mapTab = button('Map', () => setUi({ tab: 'map', collapsed: false }));
         const profitTab = button('Profit', () => setUi({ tab: 'profit', collapsed: false }));
+        const nowTab = button('Now', () => setUi({ tab: 'now', collapsed: false }));
         const inventoryTab = button('Inventory', () => setUi({ tab: 'inventory', collapsed: false }));
         const skillTab = button('Skills', () => setUi({ tab: 'skills', collapsed: false }));
         // A second press goes back to the tab you were on
@@ -5404,6 +5705,7 @@
         // A shadow root keeps the game's styles and ours apart
         const host = element('div');
         const nav = element('div', { className: 'nav' }, [
+            nowTab,
             productionTab,
             asteroidTab,
             mapTab,
@@ -5438,7 +5740,7 @@
         }
         document.body.appendChild(host);
 
-        view = { tabs: { production: productionTab, asteroids: asteroidTab, stations: stationTab, drones: droneTab, craft: craftTab, skills: skillTab, settings: settingsTab, inventory: inventoryTab, ships: shipTab, log: logTab, profit: profitTab, map: mapTab }, panel, grip, toggle, main, filters, stationFilters, inventoryFilters, profitFilters, body, targetBar, targetText, outline, miningBar, host };
+        view = { tabs: { now: nowTab, production: productionTab, asteroids: asteroidTab, stations: stationTab, drones: droneTab, craft: craftTab, skills: skillTab, settings: settingsTab, inventory: inventoryTab, ships: shipTab, log: logTab, profit: profitTab, map: mapTab }, panel, grip, toggle, main, filters, stationFilters, inventoryFilters, profitFilters, body, targetBar, targetText, outline, miningBar, host };
         place(panel);
         makeMovable(panel, bar);
         makeResizable(panel, body, grip);
@@ -5451,11 +5753,13 @@
             showTileProfit();
             showMarketStock();
             showMaxButton();
+            showRefineTimes();
             filterNotices();
             if (!mapping) followMap();
             if (!panning && !ui.collapsed && destination()) redrawMap?.();
             showMining();
             showLaserWarning();
+            showNowCount();
             closeSettledFlight();
             renderIfChanged();
         }, 1000);
