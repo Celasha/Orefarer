@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Orefarer Tracker
 // @namespace    orefarer-tools
-// @version      1.23.1
+// @version      1.24.0
 // @description  Tracks your production jobs and asteroid deposits, and plans drone hauling. Sends nothing to the game. Optionally presses max in the refine dialog (off by default).
 // @author       Celasha and Claude, thank you to Bromancing_Llama, creator of the Orefarer Tools wiki and calculators
 // @license      CC-BY-NC-SA-4.0
@@ -21,7 +21,7 @@
 (function () {
     'use strict';
 
-    const VERSION = '1.23.1'; // Shown under Settings. Keep the same as @version above
+    const VERSION = '1.24.0'; // Shown under Settings. Keep the same as @version above
     const DATA_KEY = 'orefarerTracker.data';
     const UI_KEY = 'orefarerTracker.ui';
     const SERVICES = { refiners: 'Refine', '3d_printers': 'Print', factories: 'Fabricate' };
@@ -783,6 +783,12 @@
             })),
             // Blueprints kept in your home station's blueprint hold
             blueprints: (self.home?.blueprintHold ?? []).map((entry) => entry.itemId ?? entry.materialId),
+            // Modules kept in your home station's equipment hold
+            equipment: (self.home?.equipmentHold ?? []).map((entry) => ({
+                kind: entry.kind ?? 'printed',
+                id: entry.itemId ?? entry.materialId,
+                amount: entry.amount ?? 1,
+            })),
             // Everything fitted to your ships, the one you are flying included
             fitted: (self.ships ?? []).flatMap((ship) =>
                 Object.values(ship.equipment ?? {})
@@ -893,6 +899,8 @@
                 distance,
                 captain: data.skills.captain - flight.captain,
                 explorer: data.skills.explorer - flight.explorer,
+                ship: flight.ship,
+                pace: flight.pace,
             },
         ].slice(-100);
     }
@@ -908,6 +916,9 @@
         if (!Number.isFinite(captain)) return;
         closeSettledFlight();
         const route = self.route ?? null;
+        // Captain XP depends on the ship, so flights are told apart by its type and tier
+        const flown = self.shipType ?? (self.ships ?? []).find((entry) => entry.active)?.shipType;
+        const ship = flown && self.shipTier ? `${flown}:${self.shipTier}` : null;
         // A finished or abandoned flight leaves every tile it passed over visited
         if (data.underway && route?.startedAt !== data.underway.startedAt) {
             const end = route ? route.from : data.position;
@@ -924,6 +935,7 @@
         data.skills = {
             captain,
             explorer: explorer ?? 0,
+            ship,
             to: route ? { x: route.to.x, y: route.to.y } : null,
             at: route || !data.position ? null : { ...data.position },
         };
@@ -940,6 +952,8 @@
                 startedAt: route.startedAt,
                 captain,
                 explorer: explorer ?? 0,
+                ship,
+                pace: [self.engine].flat().find(Boolean)?.timePerDistance ?? null,
             };
         }
     }
@@ -1044,10 +1058,15 @@
         const needed = xpForLevel(target) - skills.captain;
 
         const flights = data.flights ?? [];
-        const found = xpRate(flights.filter((flight) => flight.explorer > 0));
-        const repeat = xpRate(flights.filter((flight) => flight.explorer <= 0));
-        // Until measured: 1 to 1.3, from one test flight
-        const [low, high] = [repeat ?? 1, found ?? 1.3].sort((a, b) => a - b);
+        // Flights from before 0.10.4 changed the XP rules carry no ship, so they are left out too
+        const inShip = flights.filter((flight) => skills.ship && flight.ship === skills.ship);
+        const [type, tier] = (skills.ship ?? '').split(':');
+        const hull = Object.values(HULLS).find((entry) => entry[0] === type && entry[1] === Number(tier));
+        const shipName = hull?.[2] ?? 'this ship';
+        const found = xpRate(inShip.filter((flight) => flight.explorer > 0));
+        const repeat = xpRate(inShip.filter((flight) => flight.explorer <= 0));
+        const measured = [repeat, found].filter((rate) => rate !== null).sort((a, b) => a - b);
+        const [low, high] = [measured[0], measured.at(-1)];
         const seconds = data.mining?.flightSeconds;
         const span = (from, to) => (from === to ? from : `${from} to ${to}`);
         const range = (perDistance) => Math.ceil(needed / perDistance);
@@ -1063,16 +1082,18 @@
             element('label', {}, ['Target level ', input]),
             line(`${needed.toLocaleString()} XP to go`),
             line(
-                `About ${span(range(high).toLocaleString(), range(low).toLocaleString())} distance to fly` +
-                    (seconds
-                        ? `, ${span(duration(range(high) * seconds), duration(range(low) * seconds))} with your engine`
-                        : '')
+                !measured.length
+                    ? `Distance to fly: not measured yet in your ${shipName}. Fly a few times with the game open.`
+                    : `About ${span(range(high).toLocaleString(), range(low).toLocaleString())} distance to fly` +
+                          (seconds
+                              ? `, ${span(duration(range(high) * seconds), duration(range(low) * seconds))} with your engine`
+                              : '')
             ),
             line(
-                `XP per distance: new space ${found?.toFixed(2) ?? 'not measured'}, ` +
+                `XP per distance in your ${shipName}: new space ${found?.toFixed(2) ?? 'not measured'}, ` +
                     `repeat space ${repeat?.toFixed(2) ?? 'not measured'}`,
-                'Measured from your own flights. A flight counts as new space if your Explorer XP rose during it. ' +
-                    'Until there is enough to go on, 1 to 1.3 is assumed, from one test flight.'
+                'Measured from your own flights in this type and tier of ship. A flight counts as new space if your ' +
+                    'Explorer XP rose during it. Flights from before game release 0.10.4 are not used.'
             ),
         ];
 
@@ -1082,15 +1103,15 @@
             content.push(line('Your ship has not been seen yet.'));
         } else {
             const leg = LEG_LIMIT[data.mining.shipTier] ?? 50;
-            const plain = repeat ?? 1;
-            const newer = found ?? 1.3;
+            const plain = repeat ?? found;
+            const newer = found ?? repeat;
             const rows = flightIdeas(start, leg, data.mining.home).map((idea) => {
                 const xp = Math.round(idea.distance * (plain + (newer - plain) * (idea.fresh / idea.tiles)));
                 return row([
                     coordinates(idea.to),
                     idea.distance.toFixed(0),
                     `${idea.fresh} of ${idea.tiles}`,
-                    `~${xp}`,
+                    measured.length ? `~${xp}` : '?',
                     seconds ? duration(idea.distance * seconds) : '?',
                 ]);
             });
@@ -1105,13 +1126,13 @@
                             'Tiles on the way you have not visited, as far as the tracker knows. It knows your flights ' +
                                 'it has seen and the parts of the map you have viewed, so older ground can still count as new.',
                         ],
-                        ['Captain XP', '~ means an estimate, from the XP per distance above.'],
+                        ['Captain XP', '~ means an estimate, from the XP per distance above. ? means not measured in this ship yet.'],
                         'Time',
                     ],
                     rows
                 )
             );
-            if (newer <= plain) content.push(line('So far new space has not paid more than repeat space.'));
+            if (found !== null && repeat !== null && newer <= plain) content.push(line('So far new space has not paid more than repeat space.'));
         }
 
         if (flights.length) {
@@ -1128,7 +1149,7 @@
                     ])
                 );
             content.push(
-                element('h4', { textContent: `Recent flights (${flights.length} recorded)` }),
+                element('h4', { textContent: `Recent flights (${flights.length} recorded, ${inShip.length} used above)` }),
                 table(['From', 'To', 'Distance', 'Captain XP', 'Explorer XP'], rows)
             );
         } else {
@@ -1540,6 +1561,9 @@
         const mining = data.mining ?? {};
         for (const slot of mining.slots ?? []) {
             add('stored', 'Ship cargo', slot.kind, slot.itemId, slot.amount, slot.quality);
+        }
+        for (const item of mining.equipment ?? []) {
+            add('stored', 'Home equipment hold', item.kind, item.id, item.amount);
         }
         for (const station of Object.values(data.stations)) {
             const name = station.name ?? 'Unknown station';
@@ -3553,6 +3577,10 @@
             add('Ship cargo', slot.kind, slot.itemId, slot.amount, slot.quality);
         }
         const places = ['your cargo'];
+        if (data.mining?.equipment?.length) {
+            for (const item of data.mining.equipment) add('Home equipment hold', item.kind, item.id, item.amount);
+            places.push('your home equipment hold');
+        }
         for (const station of Object.values(data.stations)) {
             const name = station.name ?? 'Unknown station';
             if (station.storage?.length) {
@@ -5979,6 +6007,28 @@
         return node;
     }
 
+    // The game does not say how far a hotspot reaches. The community wiki puts it at 5 to 10 tiles across
+    const HOTSPOT_REACH = 5;
+
+    /** The nearest hotspot of a deposit's own material that it is within reach of, if any */
+    function hotspotOver({ x, y, material }) {
+        const id = material.replace(/ /g, '_');
+        const away = (spot) => Math.hypot(spot.x - x, spot.y - y);
+        return (data.hotspots ?? [])
+            .filter((spot) => spot.materialId === id && away(spot) <= HOTSPOT_REACH)
+            .sort((a, b) => away(a) - away(b))[0];
+    }
+
+    function hotspotMark(spot) {
+        return element('span', {
+            className: 'explained',
+            textContent: '◎',
+            title:
+                `◎ = in a ${words(spot.materialId)} hotspot: within ${HOTSPOT_REACH} tiles of its centre at ` +
+                `(${spot.x}, ${spot.y}). The reach is an estimate, as the game does not give one.`,
+        });
+    }
+
     function asteroidContent() {
         const rows = asteroidRows();
         if (!rows.length) {
@@ -6154,12 +6204,14 @@
 
         const shown = rows.slice(0, MAX_ROWS).flatMap((entry) => {
             const option = options.get(entry);
+            const name = option
+                ? nonstop(entry, option)
+                : entry.recipe
+                  ? element('span', { className: 'explained', textContent: words(entry.material), title: entry.recipe })
+                  : words(entry.material);
+            const spot = hotspotOver(entry);
             const main = row([
-                option
-                    ? nonstop(entry, option)
-                    : entry.recipe
-                      ? element('span', { className: 'explained', textContent: words(entry.material), title: entry.recipe })
-                      : words(entry.material),
+                spot ? element('span', {}, [name, ' ', hotspotMark(spot)]) : name,
                 Math.round(entry.mass).toLocaleString(),
                 `${(entry.quality * 100).toFixed(1)}%`,
                 coordinates(entry),
@@ -6257,6 +6309,7 @@
                 data.mining?.credits,
                 (data.mining?.slots ?? []).map((slot) => [slot.itemId, Math.round(slot.amount)]),
                 (data.mining?.fitted ?? []).map((part) => part.id),
+                data.mining?.equipment,
                 Object.values(data.stations).map((station) => [station.storage, station.ready, station.listed]),
             ],
             ships: [
@@ -6295,6 +6348,7 @@
                 Object.values(data.stations).map((station) => [station.storage, station.ready, station.listed]),
                 Object.keys(data.asteroids),
                 data.mining?.blueprints,
+                data.mining?.equipment,
                 data.mining?.material,
                 data.mining?.asteroidId,
                 data.mining?.ships,
@@ -6305,6 +6359,7 @@
                 Object.values(data.stations).map((station) => [station.storage, station.ready, station.listed]),
                 Object.keys(data.asteroids),
                 data.mining?.blueprints,
+                data.mining?.equipment,
                 data.mining?.material,
                 data.mining?.asteroidId,
                 data.mining?.ships,

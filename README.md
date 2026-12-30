@@ -8,7 +8,7 @@ production and what your asteroids hold, and helps plan mining, hauling and craf
   can keep up with nonstop (≈∞ if they nearly can, with how long it lasts; dim if you do not own the laser for it).
   C/min is what one hold of a deposit earns for each minute of flying and mining, at the best buy order, less drone fuel, flying
   straight. Flight shows the slingshot time under the straight one where that is clearly quicker. At and Dist sort
-  nearest or farthest. Alloy deposits are listed too, with their quality, without needing the alloy laser.
+  nearest or farthest. ◎ marks a deposit inside a hotspot for its own material (within an estimated 5 tiles). Alloy deposits are listed too, with their quality, without needing the alloy laser.
 - **Map:** an overview of what you have seen, which zooms out further than the game.
 - **Stations:** services and storage.
 - **Drones:** how far out drones can haul nonstop.
@@ -20,7 +20,7 @@ production and what your asteroids hold, and helps plan mining, hauling and craf
   asteroids last seen over 12 hours ago.
 - **Craft log:** the same for everything you have added, counting your stock once. ⚙ Settings chooses whether market goods ready to
   collect or listed for sale count as yours.
-- **Inventory:** everything it has seen that is yours, where it is, and what it would sell for.
+- **Inventory:** everything it has seen that is yours, your home equipment hold included, where it is, and what it would sell for.
 - **Now:** what has stopped or is about to, what is ready to collect, idle machines and open daily tasks. For a
   task to post sell orders, how much yield to list and where, and the ore that takes.
 - **New project notices:** what it pays, how much is still open to you, how that compares with the market, and the
@@ -40,7 +40,7 @@ production and what your asteroids hold, and helps plan mining, hauling and craf
 - **Map tooltips:** the flying time to the tile under your cursor, and by slingshot where that is quicker.
 - **Map:** a glow on where you are flying, hotspot names and an outline of how far one flight can go.
 - **Ships:** the ships you own, where they are and what is fitted. The Craft tab can plan building one.
-- **Skills:** Captain XP to your target level, measured from your own flights, and where to fly next to cross the most new space.
+- **Skills:** Captain XP to your target level, measured from your own flights in the same type and tier of ship, and where to fly next to cross the most new space.
 - While mining, it shows when mining will stop and why, and fill times on your cargo. While your drones are
   carrying, the game's mining box also shows what will stop you first. Daily tasks for
   the ore you are mining show how long they will take, and refine and ore-selling tasks show how much more you need. The mining box also estimates how much you have mined on
