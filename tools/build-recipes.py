@@ -76,9 +76,28 @@ parts = rf'({ITEM}):\{{name:[^,{{}}]+,(?:threshold:[0-9e*]+,)?durationSeconds:([
 for item, seconds, inputs in re.findall(parts, bundle):
     add('f', item, table(inputs), product(seconds))
 
-# The power core
-core = find(r'id:"power_core",name:"Power Core",durationSeconds:(\d+),inputs:Object\.entries\(\{([^}]*)\}', 'the power core')
-add('f', 'power_core', table(core[2]), int(core[1]))
+# Written out one at a time under a name that is not a plain string: the power core, the delivery drone and the radars.
+# A radar's id is held in a constant, two steps away.
+def constant_id(name):
+    held = find(rf'(?<![\w$]){re.escape(name)}=Object\.freeze\(\{{id:({NAME}),', f'the item {name}')[1]
+    return find(rf'(?<![\w$]){re.escape(held)}="({ITEM})"', f'the id of {name}')[1]
+
+
+for item, held, seconds, inputs in re.findall(
+    rf'\{{id:(?:"({ITEM})"|({NAME})\.id),name:[^,{{}}]+,durationSeconds:([0-9e*]+),inputs:Object\.entries\(\{{([^{{}}]*)\}}', bundle
+):
+    add('f', item or constant_id(held), table(inputs), product(seconds))
+if 'power_core' not in recipes:
+    sys.exit('Could not find the power core, so the bundle has changed shape')
+
+# Ore purifiers: one recipe shared between two tiers, choosing its figures by the tier
+if 'ore_purifier_t${' in bundle:
+    purifier = find(
+        r'durationSeconds:\(([\w$])===3\?(\d+):(\d+)\)\*(\d+),inputs:Object\.entries\(\1===3\?\{([^{}]*)\}:\{([^{}]*)\}\)',
+        'the ore purifier recipes',
+    )
+    for tier, days, inputs in ((3, purifier[2], purifier[5]), (4, purifier[3], purifier[6])):
+        add('f', f'ore_purifier_t{tier}', table(inputs), int(days) * int(purifier[4]))
 
 
 # The First Light event's drone, printed only while the event runs

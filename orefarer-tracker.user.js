@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Orefarer Tracker
 // @namespace    orefarer-tools
-// @version      1.23.0
+// @version      1.23.1
 // @description  Tracks your production jobs and asteroid deposits, and plans drone hauling. Sends nothing to the game. Optionally presses max in the refine dialog (off by default).
 // @author       Celasha and Claude, thank you to Bromancing_Llama, creator of the Orefarer Tools wiki and calculators
 // @license      CC-BY-NC-SA-4.0
@@ -21,7 +21,7 @@
 (function () {
     'use strict';
 
-    const VERSION = '1.23.0'; // Shown under Settings. Keep the same as @version above
+    const VERSION = '1.23.1'; // Shown under Settings. Keep the same as @version above
     const DATA_KEY = 'orefarerTracker.data';
     const UI_KEY = 'orefarerTracker.ui';
     const SERVICES = { refiners: 'Refine', '3d_printers': 'Print', factories: 'Fabricate' };
@@ -42,6 +42,7 @@
     const RECIPES = {
         actuator: ["p",240,{"iron":2.0,"copper":1.0,"carbon":1.0}],
         airlock: ["f",1800,{"hull_panel":2.0,"pressure_vessel":2.0,"actuator":2.0,"circuit_board":1.0,"wiring_bundle":1.0}],
+        asteroid_survey_radar: ["f",86400,{"titanium_steel_frame":5.0,"ceramic_liner":6.0,"sensor_array":8.0,"radiation_shield":5.0,"fuel_cartridge":1.0,"wiring_bundle":6.0,"circuit_board":6.0,"heat_sink":3.0}],
         auxiliary_fuel_tank_t1: ["f",86400,{"hull_panel":10.0,"structural_frame":10.0,"titanium_brace":10.0,"composite_panel":5.0,"actuator":5.0}],
         auxiliary_fuel_tank_t2: ["f",172800,{"hull_panel":20.0,"steel_frame":20.0,"titanium_brace":20.0,"composite_panel":10.0,"actuator":10.0}],
         auxiliary_fuel_tank_t3: ["f",259200,{"hull_panel":30.0,"titanium_steel_frame":30.0,"titanium_brace":30.0,"composite_panel":15.0,"actuator":15.0}],
@@ -82,6 +83,7 @@
         dart_t2: ["s",64800,{"iron":300.0,"copper":60.0,"titanium":150.0,"silicon":75.0,"carbon":300.0}],
         dart_t3: ["s",129600,{"iron":600.0,"copper":120.0,"titanium":300.0,"silicon":150.0,"carbon":600.0}],
         dart_t4: ["s",129600,{"silicarb":300.0,"titanium_steel":240.0,"steel":180.0,"bronze":90.0,"cupronickel":60.0,"invar":60.0,"gold":60.0,"silver":60.0}],
+        delivery_drone: ["f",1800,{"hull_panel":1.0,"circuit_board":1.0,"actuator":1.0,"heat_sink":1.0}],
         drone_bay_t1_1: ["f",21600,{"structural_frame":1.0,"wiring_bundle":1.0,"circuit_board":1.0,"actuator":1.0}],
         drone_bay_t1_2: ["f",21600,{"structural_frame":3.0,"wiring_bundle":3.0,"circuit_board":3.0,"actuator":3.0,"drone_bay_t1_1":1.0}],
         drone_bay_t2_1: ["f",21600,{"steel_frame":2.0,"wiring_bundle":2.0,"silver_plated_circuit_board":2.0,"actuator":2.0,"titanium_brace":2.0,"sensor_array":2.0,"drone_bay_t1_2":1.0}],
@@ -142,6 +144,7 @@
         iron_mining_laser_t3: ["f",28800,{"titanium_steel_frame":3.0,"wiring_bundle":3.0,"gold_plated_circuit_board":3.0,"heat_sink":3.0,"iron_laser_head":3.0,"iron_mining_laser_t2":1.0}],
         iron_mining_laser_t4: ["f",36000,{"titanium_steel_frame":3.0,"wiring_bundle":3.0,"gold_plated_circuit_board":3.0,"heat_sink":3.0,"iron_laser_head":3.0,"silicarb_casing":1.0,"precision_servo":1.0,"iron_mining_laser_t3":1.0}],
         magnetic_pulse_coil: ["p",540,{"copper":4.0,"titanium":3.0,"silicon":2.0}],
+        mobile_radar: ["f",86400,{"titanium_steel_frame":6.0,"ceramic_liner":8.0,"sensor_array":10.0,"radiation_shield":6.0,"fuel_cartridge":1.0,"wiring_bundle":8.0,"circuit_board":8.0,"heat_sink":4.0}],
         narwal_t1: ["s",86400,{"iron":80.0,"copper":40.0,"silicon":20.0,"carbon":40.0}],
         narwal_t2: ["s",259200,{"iron":720.0,"copper":360.0,"silicon":270.0,"carbon":270.0,"titanium":180.0,"gold":50.0}],
         narwal_t3: ["s",604800,{"iron":2160.0,"copper":1080.0,"silicon":810.0,"carbon":810.0,"titanium":540.0,"gold":150.0}],
@@ -152,6 +155,8 @@
         nickel_mining_laser_t3: ["f",57600,{"titanium_steel_frame":6.0,"wiring_bundle":6.0,"gold_plated_circuit_board":6.0,"heat_sink":6.0,"nickel_laser_head":6.0,"nickel_mining_laser_t2":1.0}],
         nickel_mining_laser_t4: ["f",72000,{"titanium_steel_frame":6.0,"wiring_bundle":6.0,"gold_plated_circuit_board":6.0,"heat_sink":6.0,"nickel_laser_head":6.0,"silicarb_casing":1.0,"precision_servo":1.0,"nickel_mining_laser_t3":1.0}],
         orbital_camera_assembly: ["f",1800,{"structural_frame":2.0,"sensor_array":3.0,"circuit_board":2.0,"wiring_bundle":1.0,"composite_panel":1.0,"actuator":2.0,"gold_plated_circuit_board":1.0}],
+        ore_purifier_t3: ["f",432000,{"dust_collector_t2":3.0,"titanium_steel_frame":60.0,"precision_servo":60.0,"magnetic_pulse_coil":40.0,"silver_plated_circuit_board":40.0,"heat_sink":25.0}],
+        ore_purifier_t4: ["f",604800,{"titanium_steel_frame":80.0,"precision_servo":60.0,"silicarb_casing":80.0,"gold_plated_circuit_board":40.0,"heat_sink":50.0,"ore_purifier_t3":1.0}],
         pioneer_1: ["s",604800,{"titanium_steel":2000.0,"silicarb":1500.0,"steel":1000.0,"invar":600.0,"bronze":400.0,"cupronickel":300.0,"gold":200.0,"silver":200.0}],
         porter: ["s",21600,{"iron":100.0,"copper":20.0,"titanium":50.0,"silicon":25.0,"carbon":100.0}],
         porter_t2: ["s",43200,{"iron":200.0,"copper":40.0,"titanium":100.0,"silicon":50.0,"carbon":200.0,"tin":10.0,"nickel":20.0}],
