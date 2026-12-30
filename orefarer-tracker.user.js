@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Orefarer Tracker
 // @namespace    orefarer-tools
-// @version      1.22.0
+// @version      1.23.0
 // @description  Tracks your production jobs and asteroid deposits, and plans drone hauling. Sends nothing to the game. Optionally presses max in the refine dialog (off by default).
 // @author       Celasha and Claude, thank you to Bromancing_Llama, creator of the Orefarer Tools wiki and calculators
 // @license      CC-BY-NC-SA-4.0
@@ -21,7 +21,7 @@
 (function () {
     'use strict';
 
-    const VERSION = '1.22.0'; // Shown under Settings. Keep the same as @version above
+    const VERSION = '1.23.0'; // Shown under Settings. Keep the same as @version above
     const DATA_KEY = 'orefarerTracker.data';
     const UI_KEY = 'orefarerTracker.ui';
     const SERVICES = { refiners: 'Refine', '3d_printers': 'Print', factories: 'Fabricate' };
@@ -348,6 +348,7 @@
         craftItem: '',
         craftQty: 1,
         craftList: null, // Your craft log: [{ id, qty }]
+        makeBlueprint: true, // Plan the design packages for a ship blueprint you do not have
         skillTarget: null, // Captain level you are aiming for
         autoMax: false, // Fill in amounts in the game's dialogs. Off unless you turn it on
         lanes: 1, // How many lanes to split what you can make across. 1 fills in all of it
@@ -2428,6 +2429,8 @@
      * from where you are now. A spot that gets the whole amount is preferred to one that stops short.
      */
     function bestSpot(material, wanted) {
+        // A ship with no cargo hold, such as a Wayfarer, has no mining time to give
+        if (!(data.mining?.slotCapacity > 0)) return null;
         const key = `${material}|${wanted}`;
         const known = buyRates.get(key);
         if (known && serverNow() - known.at < 10) return known.found;
@@ -2507,6 +2510,13 @@
         }
     }
 
+    /** The better buy order for an ore: raw or refined, both per m³ of what it refines into */
+    const bestOffer = (material) =>
+        ['raw', 'refined']
+            .map((kind) => ({ kind, price: priceOf(`${kind}:${material}`, 'buy') }))
+            .filter((offer) => offer.price !== null)
+            .sort((a, b) => b.price - a.price)[0] ?? null;
+
     /** The price on the side you value things at, or else the other one: { price, side }, or null */
     function anyPrice(key) {
         const sides = [ui.profitAt, ui.profitAt === 'buy' ? 'sell' : 'buy'];
@@ -2534,53 +2544,78 @@
         return reference > 0 ? reference * times * (project.type === 'maintenance' ? 2 : 1) : null;
     }
 
-    function projectNoticeLines(project) {
-        const lines = [];
+    /** Refined material or finished items of yours, in your cargo and station storage */
+    const heldGoods = (id, kind) =>
+        [
+            ...(data.mining?.slots ?? []).map((item) => ({ ...item, id: item.itemId })),
+            ...Object.values(data.stations).flatMap((station) => station.storage ?? []),
+        ]
+            .filter((item) => item.id === id && item.kind === kind)
+            .reduce((sum, item) => sum + item.amount, 0);
+
+    /**
+     * For each thing a project wants: whether to deliver it, and what you have to give. The rest is in the tooltip.
+     * @returns {{lines: string[], detail: string[]}}
+     */
+    function projectNoticeText(project) {
         const two = (value) => value.toLocaleString(undefined, { maximumFractionDigits: 2 });
-        for (const item of Object.keys(project.requirements ?? {}).slice(0, 3)) {
+        const found = [];
+        for (const item of Object.keys(project.requirements ?? {}).slice(0, 4)) {
             const pays = projectRate(project, item);
             if (pays === null) continue;
             const kind = project.inputKinds?.[item] ?? (RECIPES[item] ? 'printed' : 'refined');
             const unit = kind === 'printed' ? '' : ' m³';
+            const each = kind === 'printed' ? 'each' : 'per m³';
             const remaining = Number(
                 project.remaining?.[item] ?? project.requirements[item] - (project.delivered?.[item] ?? 0)
             );
             const incoming = Number(project.incoming?.[item] ?? 0);
-            const open = Math.max(0, remaining - incoming);
-            const mine =
-                item === 'uranium' && project.uraniumPilotLimit > 0
-                    ? Math.max(0, project.uraniumPilotLimit - (project.pilotUraniumDelivered ?? 0))
-                    : Infinity;
-            const yours = Math.min(open, mine);
-            lines.push(`Pays ${two(pays)} C per ${kind === 'printed' ? '' : 'm³ '}${words(item)}`);
-            lines.push(
-                `${mine < open ? 'Your limit' : 'Still open'}: ${amount(yours)}${unit} = ${credits(yours * pays)} C` +
-                    (incoming > 0 ? ` (${amount(incoming)}${unit} incoming)` : '')
-            );
-            const market = kind === 'raw' ? null : anyPrice(`${kind}:${item}`);
-            if (market) {
-                const gain = pays - market.price;
-                lines.push(
-                    `${market.side === 'buy' ? 'Best bid' : 'Asking'} ${two(market.price)}: ` +
-                        `${gain > 0 ? '+' : ''}${two(gain)} ${kind === 'printed' ? 'each' : 'per m³'}`
-                );
+            let open = Math.max(0, remaining - incoming);
+            if (item === 'uranium' && project.uraniumPilotLimit > 0) {
+                open = Math.min(open, Math.max(0, project.uraniumPilotLimit - (project.pilotUraniumDelivered ?? 0)));
             }
+            // The same comparison as on the project's own tiles
+            const worth = projectProfit(kind, words(item), pays.toFixed(2), String(open));
+            const gain = worth?.profit ?? null;
+            const instead = gain === null ? null : pays - gain;
+            const give = Math.min(open, heldGoods(item, kind));
+            const verdict = gain === null ? '?' : gain > 0 ? '✓' : '✗';
+            const compared =
+                instead === null
+                    ? 'nothing to compare with'
+                    : kind === 'printed'
+                      ? `its materials are worth ${two(instead)} C`
+                      : anyPrice(`${kind}:${item}`)?.side === 'buy'
+                        ? `buy orders pay ${two(instead)} C`
+                        : `on sale for ${two(instead)} C`;
+            const have =
+                give > 0
+                    ? `You have ${amount(give)}${unit} to give: ${credits(give * pays)} C`
+                    : `You have none · ${amount(open)}${unit} wanted`;
             const spot =
-                kind === 'refined' && yours > 0 && data.mining && LASER_ORES.concat('water').includes(item)
-                    ? bestSpot(item, yours)
+                kind === 'refined' && open > 0 && data.mining && LASER_ORES.concat('water').includes(item)
+                    ? bestSpot(item, open)
                     : null;
-            if (spot?.whole) {
-                const { x, y } = spot.way.deposit;
-                lines.push(
-                    `Mine at ${x}, ${y}: ${duration(spot.seconds)}, ${credits((yours * pays) / (spot.seconds / 60))} C/min`
-                );
-            }
+            found.push({
+                gain,
+                lines: [`${verdict} ${words(item)}: project pays ${two(pays)} C ${each}, ${compared}`, `     ${have}`],
+                detail: [
+                    `${words(item)}: ${amount(open)}${unit} still wanted` +
+                        (incoming > 0 ? `, ${amount(incoming)}${unit} more on the way` : '') +
+                        `, ${credits(open * pays)} C in all.`,
+                    ...(spot?.whole
+                        ? [`Mining it: ${duration(spot.seconds)} at ${spot.way.deposit.x}, ${spot.way.deposit.y}.`]
+                        : []),
+                ],
+            });
         }
+        found.sort((a, b) => (b.gain > 0) - (a.gain > 0));
+        const lines = found.flatMap((entry) => entry.lines);
         const from = shipNow();
         if (lines.length && from && data.mining?.flightSeconds > 0) {
-            lines.push(`Flight ${duration(travel(from, project).seconds)}`);
+            lines.push(`Flight there ${duration(travel(from, project).seconds)}`);
         }
-        return lines;
+        return { lines, detail: found.flatMap((entry) => entry.detail) };
     }
 
     function showProjectNotices() {
@@ -2588,13 +2623,19 @@
             const title = copy.querySelector(':scope > span')?.textContent ?? '';
             const [, x, y] = /\((-?\d+), (-?\d+)\)/.exec(copy.querySelector(':scope > strong')?.textContent ?? '') ?? [];
             const project = /new .*project/i.test(title) && x !== undefined ? projectAt(Number(x), Number(y)) : null;
-            const lines = project ? projectNoticeLines(project) : [];
+            const { lines, detail } = project ? projectNoticeText(project) : { lines: [], detail: [] };
             note(
                 copy,
                 lines.join('\n'),
-                'From the tracker. The price compared is what you would pay or forgo for the goods: the price you value ' +
-                    'things at (⚙ Settings), or the other if there is none. Before fees, fuel and refining time; others ' +
-                    'can deliver first. Flight is from where your ship is now.',
+                [
+                    'From the tracker.',
+                    '✓ pays more than the goods are worth: deliver. ✗ pays less: keep or sell them. ? no price to go by.',
+                    '',
+                    ...detail,
+                    '',
+                    'Prices are the ones you value things at (⚙ Settings), or the other if there is none. Before fees ' +
+                        'and fuel; others can deliver first.',
+                ].join('\n'),
                 // Spelled out, as the notice styles its own spans as headings
                 'white-space:pre-line;font-size:12px;font-weight:400;letter-spacing:0;line-height:1.45;' +
                     'color:var(--color-text-muted);cursor:help'
@@ -2978,6 +3019,7 @@
         .muted { color: #8d98a6; font-weight: normal; }
         .ready { color: #6fdc8c; font-weight: bold; }
         .stale { color: #ffd98a; }
+        ol { margin: 4px 0; padding-left: 20px; }
         .outline { position: fixed; z-index: 2147483645; box-sizing: border-box; border: 4px solid #ffd54a;
             pointer-events: none; }
         [hidden] { display: none !important; }
@@ -3133,7 +3175,7 @@
             setting(
                 'warnLaser',
                 'Warn when your laser cannot mine where you are flying',
-                'Goes by what your craft log is short of on that asteroid, or else its main ore. Only asteroids seen in the last 12 hours.'
+                'Goes by what your craft log is short of and your daily tasks want on that asteroid, or else its main ore. Only asteroids seen in the last 12 hours.'
             ),
             setting(
                 'hideTimeUntilFull',
@@ -3315,14 +3357,17 @@
                 const where = point
                     ? element('span', {}, [item.station?.name ? `${item.station.name} ` : '', coordinates(point)])
                     : '';
+                const titled = !item.live && item.title;
+                const what = titled
+                    ? element('span', { className: 'explained', textContent: item.what, title: item.title })
+                    : null;
+                linkSpot(what); // A sell task says where to dig
                 return row([
                     item.live
                         ? timed('span', (node) => {
                               node.textContent = item.what + item.live();
                           })
-                        : item.title
-                          ? element('span', { className: 'explained', textContent: item.what, title: item.title })
-                          : item.what,
+                        : what ?? item.what,
                     where,
                     distance > 0 ? duration(travel(data.position, point).seconds) : distance === 0 ? 'here' : '',
                     item.seen ? ageCell(item.seen) : '',
@@ -3564,6 +3609,45 @@
      * Break an item down into the jobs to run and the refined materials to find, using up what you hold.
      * The item asked for is always built; only its parts are taken from stock.
      */
+    // Captain level for each tier of ship, from the game's level table
+    const PILOT_LEVEL = [1, 1, 10, 20, 30];
+    const BLUEPRINT_FEE = 6250; // For each tier of the ship the blueprint is for
+    const BLUEPRINT_PACKAGES = 25;
+
+    /**
+     * What the blueprints for the ships on a build list take. Each assembly uses one. Past the first tier, one can be
+     * made from a ship of the tier before, with design packages of the new tier.
+     */
+    function blueprintNeeds(list) {
+        const counts = {};
+        for (const { id, qty } of list) if (HULLS[id]) counts[id] = (counts[id] ?? 0) + qty;
+        if (!Object.keys(counts).length) return [];
+        const owned = inventory();
+        return Object.entries(counts).map(([hull, count]) => {
+            // Possibly specialised: blueprint_<hull>__<kind>
+            const isBlueprint = (id) => id === `blueprint_${hull}` || id?.startsWith(`blueprint_${hull}__`);
+            const have =
+                (data.mining?.blueprints ?? []).filter(isBlueprint).length +
+                owned
+                    .filter((item) => isBlueprint(item.id))
+                    .reduce((sum, item) => sum + item.stored + item.listed, 0);
+            const [type, tier] = HULLS[hull];
+            const source = Object.keys(HULLS).find((id) => HULLS[id][0] === type && HULLS[id][1] === tier - 1);
+            const family = ['porter', 'boomerang', 'tender'].includes(type) ? 'drone' : 'ship';
+            const need = Math.max(0, count - have);
+            return {
+                hull,
+                tier,
+                need,
+                source,
+                remote: family === 'drone',
+                package: `${family}_design_package_t${tier}`,
+                fee: BLUEPRINT_FEE * tier * need,
+                make: need > 0 && Boolean(source) && ui.makeBlueprint,
+            };
+        });
+    }
+
     /**
      * One plan for everything on the build list, so stock is only counted once.
      * Each need is kept as { listed item: amount }, which says what it is for.
@@ -3584,6 +3668,10 @@
             Object.keys(RECIPES[id][2]).forEach(visit);
             order.unshift(id);
         };
+        // Design packages for blueprints to be made. Needed as parts are, so ones you hold are used. Visited first,
+        // which puts them ahead of the ships in the order to make things: a blueprint comes before its assembly
+        const packages = blueprintNeeds(list).filter((blueprint) => blueprint.make);
+        for (const blueprint of packages) visit(blueprint.package);
         Object.keys(asked).forEach(visit);
 
         const total = (shares) => Object.values(shares ?? {}).reduce((sum, value) => sum + value, 0);
@@ -3592,6 +3680,9 @@
             for (const [item, value] of Object.entries(shares)) target[item] = (target[item] ?? 0) + value * factor;
         };
         const wanted = {}; // Parts needed by other things on the list
+        for (const { hull, need, package: parcel } of packages) {
+            (wanted[parcel] ??= {})[hull] = BLUEPRINT_PACKAGES * need;
+        }
         const materials = {};
         const jobs = [];
         for (const id of order) {
@@ -3864,7 +3955,11 @@
     // ---- A warning when you set off for something your fitted laser cannot mine
 
     /** What you are likely flying there for, if nothing fitted can mine it: a shortage on your craft log, or the main ore */
+    // Ship types the game gives no laser mount, so there is nothing to have forgotten
+    const NO_LASER = ['personnel', 'hauling', 'swarmkeeper', 'pioneer', 'tender', 'porter'];
+
     function missingLaser(to) {
+        if (NO_LASER.includes((data.mining?.ships ?? []).find((ship) => ship.active)?.type)) return null;
         const asteroid = Object.values(data.asteroids).find((entry) => entry.x === to.x && entry.y === to.y);
         // Not seen for this long, it may well be gone, and you may just be exploring
         if (asteroid && serverNow() - asteroid.seenAt > STALE) return null;
@@ -3875,11 +3970,21 @@
         if (!deposits.length) return null;
         const list = craftLog();
         const short = list.length ? craftPlan(list).materials.filter((entry) => entry.short > 0) : [];
-        let wanted = deposits.filter((deposit) => short.some((entry) => entry.id === deposit.id));
-        const listed = wanted.length > 0;
-        if (!listed) wanted = [[...deposits].sort((a, b) => b.mass * b.quality - a.mass * a.quality)[0]];
+        const open = data.daily?.resetsAt > serverNow() ? data.daily.tasks : [];
+        const daily = open.filter(
+            (task) => ['mine', 'refine', 'sell_ore'].includes(task.type) && task.progress < task.target
+        );
+        let wanted = deposits.filter(
+            (deposit) =>
+                short.some((entry) => entry.id === deposit.id) ||
+                daily.some((task) => task.materialId?.replace(/ /g, '_') === deposit.id)
+        );
+        const listed = wanted.some((deposit) => short.some((entry) => entry.id === deposit.id));
+        const tasked = wanted.length > 0 && !listed;
+        if (!wanted.length) wanted = [[...deposits].sort((a, b) => b.mass * b.quality - a.mass * a.quality)[0]];
+        // Able to mine any one of them, you are likely going for that
         if (wanted.some((deposit) => miningRate(deposit.id) !== null)) return null;
-        return { materials: wanted.map((deposit) => deposit.id), listed };
+        return { materials: wanted.map((deposit) => deposit.id), listed, tasked };
     }
 
     let warning = null; // { host, text }
@@ -3909,7 +4014,8 @@
                 'font:13px sans-serif;cursor:help';
             box.title =
                 'From the tracker. ⚠ means none of your fitted lasers can mine what you are likely going there for: ' +
-                'something your craft log is short of, or else the main ore. Lasers are changed at a station. ' +
+                'something your craft log is short of or a daily task wants, or else the main ore. Lasers are changed ' +
+                'at a station. ' +
                 '⚙ Settings can turn this off.';
             host.attachShadow({ mode: 'open' }).append(box);
             document.body.appendChild(host);
@@ -3924,7 +4030,8 @@
         });
         const text =
             `⚠ Your laser cannot mine ${missing.materials.map(words).join(' or ')} at ${to.x}, ${to.y}` +
-            `${missing.listed ? ', which your craft log needs' : ''}. ${advice.join(' ')}`;
+            `${missing.listed ? ', which your craft log needs' : missing.tasked ? ', which a daily task needs' : ''}. ` +
+            advice.join(' ');
         if (warning.text.textContent !== text) warning.text.textContent = text;
         warning.host.style.display = '';
     }
@@ -4019,7 +4126,7 @@
         if (!station) return null;
         // A later load starts with an empty hold, whatever you have aboard for the first
         const fill = miningLimit(deposit, drones, setup, true);
-        if (fill.reason !== 'your hold fills') return null;
+        if (fill.reason !== 'your hold fills' || !(fill.seconds > 0)) return null; // No hold to fill and come back with
         const trips = Math.ceil((mine - stop.seconds) / fill.seconds);
         const legs = [travel(deposit, station), travel(station, deposit)];
         const away = trips * legs.reduce((sum, leg) => sum + leg.seconds, 0);
@@ -4095,14 +4202,18 @@
         return { seconds: sling && mining.coins >= 1 ? sling.seconds : direct, direct, sling };
     }
 
+    function slingRoute({ board, arrive, wait }) {
+        return (
+            `board ${board.name} at (${board.x}, ${board.y}), launch to ${arrive.name} at (${arrive.x}, ${arrive.y})` +
+            (wait > 0 ? `, after a wait of about ${duration(wait)} for its departure` : '')
+        );
+    }
+
     /** The flying time as shown, and what to know before going by slingshot */
     function flying(trip) {
         const { sling } = trip;
         if (!sling) return { cell: duration(trip.seconds), notes: [] };
-        const { board, arrive, wait } = sling;
-        const route =
-            `board ${board.name} at (${board.x}, ${board.y}), launch to ${arrive.name} at (${arrive.x}, ${arrive.y})` +
-            (wait > 0 ? `, after a wait of about ${duration(wait)} for its departure` : '');
+        const route = slingRoute(sling);
         if (data.mining.coins >= 1) {
             return {
                 cell: mark(
@@ -4488,6 +4599,78 @@
         return node;
     }
 
+    /** Whether you have a ship's blueprint, and if not what making one takes, step by step */
+    function blueprintContent(blueprint, plan) {
+        const { hull, tier, need, source, make, fee, remote } = blueprint;
+        const name = words(hull);
+        const about =
+            'Assembly at a shipyard needs the matching blueprint, one for each. Engines, lasers and bays are built ' +
+            'separately.';
+        if (!need) {
+            return [element('div', { className: 'ready', textContent: `${name} blueprint: you have one.`, title: about })];
+        }
+        const none = element('div', {
+            textContent: `${name} blueprint: none seen.`,
+            title: `${about} Check the Blueprints tab of your home station's inventory, or the station market.`,
+        });
+        if (!source) return [none];
+        const choose = element('input', { type: 'checkbox', checked: ui.makeBlueprint });
+        choose.addEventListener('change', () => setUi({ makeBlueprint: choose.checked }));
+        const toggle = element(
+            'label',
+            {
+                title:
+                    'Adds the design packages to the materials and jobs below. Untick it if you will buy the ' +
+                    'blueprint, or have already started making one.',
+            },
+            [choose, ` Make it from a ${words(source)}`]
+        );
+        if (!make) return [none, element('div', {}, [toggle])];
+
+        const count = BLUEPRINT_PACKAGES * need;
+        const job = plan.jobs.find((entry) => entry.id === blueprint.package);
+        const held = job ? count - Math.min(count, job.make) : 0;
+        const short = Number.isFinite(data.mining?.credits) && data.mining.credits < fee;
+        // Copying time at base speed, by the game's own rule
+        const hours = remote || /^(wayfarer|dart)/.test(hull) ? tier * 2 : [0, 2, 6, 12, 24][tier];
+        const steps = [
+            `Print ${count} ${words(blueprint.package)}s${held ? ` (${held} held or printing)` : ''}.`,
+            remote
+                ? `Leave your ${words(source)} at a shipyard that builds the ${name}.`
+                : `Switch ships, leaving your ${words(source)} at a shipyard that builds the ${name}.`,
+            `Shipyard → Blueprints → Create next-tier blueprint. Deliver all the packages at once: the ` +
+                `${words(source)} is unavailable from the start, and the timer waits for the last one.`,
+            `Redeem it when the timer ends: ${hours}h at base speed without your ${words(source)}. Then it is back.`,
+            `Build the ${name} with “Upgrade existing ship” unticked. It takes ${duration(RECIPES[hull][1])} at base ` +
+                `speed, and you can fly your ${words(source)} all that time.`,
+        ];
+        const level = PILOT_LEVEL[tier];
+        const after = remote
+            ? []
+            : [`The new ship arrives with no engine fitted. Flying it takes Captain level ${level}.`];
+        return [
+            none,
+            element('div', {}, [toggle]),
+            element('div', {
+                className: short ? 'stale' : '',
+                textContent:
+                    `Fee: ${credits(fee)} C` +
+                    (Number.isFinite(data.mining?.credits) ? ` · you have ${credits(data.mining.credits)} C` : ''),
+                title: 'What the shipyard charges to make the blueprint. Buying one is a different price.',
+            }),
+            element(
+                'ol',
+                {
+                    title:
+                        'Using “Upgrade existing ship” instead takes fewer materials, but consumes the old ship as ' +
+                        'construction starts, leaving you without it until the new one is built.',
+                },
+                steps.map((textContent) => element('li', { textContent }))
+            ),
+            ...after.map((textContent) => element('div', { className: 'muted', textContent })),
+        ];
+    }
+
     /** Blueprints, time, materials and jobs for a list of things to build */
     function planContent(list) {
         const content = [];
@@ -4527,29 +4710,14 @@
         });
         heading.title =
             'Remaining: the jobs still to start, plus the time left on running jobs whose parts this needs. ' +
-            'Total: making every part from nothing. Jobs are counted one after another; refining and flying are not included.';
+            'Total: making every part from nothing. Jobs are counted one after another; refining, flying and the ' +
+            'blueprint timer are not included.';
         const owned = (hull) => {
             const ships = (data.mining?.ships ?? []).filter((ship) => hullOf(ship) === hull);
             const coming = ships.filter(underConstruction).length;
             return coming ? `${ships.length - coming} (+${coming})` : String(ships.length);
         };
-        // A hull is assembled from a blueprint, which may be specialised: blueprint_<hull>__<kind>
-        for (const hull of new Set(list.map((entry) => entry.id).filter((id) => HULLS[id]))) {
-            const isBlueprint = (id) => id === `blueprint_${hull}` || id?.startsWith(`blueprint_${hull}__`);
-            const held =
-                (data.mining?.blueprints ?? []).some(isBlueprint) || inventory().some((item) => isBlueprint(item.id));
-            content.push(
-                element('div', {
-                    className: held ? 'ready' : '',
-                    textContent: held
-                        ? `${words(hull)} blueprint: you have one.`
-                        : `${words(hull)} blueprint: none seen. Check your blueprint hold or the market.`,
-                    title:
-                        'Assembly at a shipyard needs the matching blueprint. Engines, lasers and bays are built ' +
-                        'separately. Upgrading a ship you own takes less than this.',
-                })
-            );
-        }
+        for (const blueprint of blueprintNeeds(list)) content.push(...blueprintContent(blueprint, plan));
         content.push(
             heading,
             timed('div', (node) => {
@@ -4836,12 +5004,24 @@
               ? (burnPerSecond / hauling(drones, distance)) * perHour
               : 0;
 
+        const fuelPrice = anyPrice(`refined:${data.mining.fuelType}`)?.price ?? null;
+        const fuelCost = fuelPrice === null ? null : fuelPerHour * fuelPrice;
+        const spent = fuelCost === null ? '' : `, about ${credits(fuelCost)} C an hour`;
+        const ore = bestOffer(id);
+        const clear =
+            ore && fuelCost !== null
+                ? [
+                      `Clear of fuel: about ${credits(perHour * entry.quality * ore.price - fuelCost)} C an hour, at the best ` +
+                          `buy order (${ore.price.toLocaleString()} C per m³)`,
+                  ]
+                : [];
         const lines = [
             ...changesNeeded(option),
             `Per hour: ${Math.round(perHour).toLocaleString()} m³ ore, ${(perHour * entry.quality).toFixed(1)} m³ refined`,
             `Lasts: ${duration(lasts)}${drain - rate > 0.001 ? ', counting other miners' : ''}` +
                 ` (${Math.round(rate * lasts).toLocaleString()} m³ for you)`,
-            `Drone fuel: ${fuelPerHour.toFixed(2)} m³ per hour, ${((fuelPerHour * lasts) / 3600).toFixed(1)} m³ in all`,
+            `Drone fuel: ${fuelPerHour.toFixed(2)} m³ per hour${spent}, ${((fuelPerHour * lasts) / 3600).toFixed(1)} m³ in all`,
+            ...clear,
         ];
         if (station.room === undefined) {
             lines.push(`Storage: not checked. Open ${station.name} in the game.`);
@@ -4857,7 +5037,8 @@
                 ...changesNeeded(option),
                 limitText(entry, drones, option),
                 `Per hour: ${Math.round(perHour).toLocaleString()} m³ ore, of which drones carry ${Math.round(perHour * option.share).toLocaleString()}`,
-                `Drone fuel: ${fuelPerHour.toFixed(2)} m³ per hour`,
+                `Drone fuel: ${fuelPerHour.toFixed(2)} m³ per hour${spent}`,
+                ...clear,
                 station.room === undefined
                     ? `Storage: not checked. Open ${station.name} in the game.`
                     : `Storage at ${station.name}: room for ${Math.round(station.room).toLocaleString()} m³`,
@@ -5264,6 +5445,7 @@
                 note(objective, text, detail, 'cursor:help');
                 const added = objective.querySelector(':scope > [data-orefarer-note]');
                 if (added) Object.assign(added.style, { color: ready ? '#6fdc8c' : '', opacity: ready ? '' : '.75' });
+                linkSpot(added);
                 continue;
             }
             let text = '';
@@ -5762,6 +5944,25 @@
         });
     }
 
+    /** Makes "at x, y" inside a line of text outline that tile when clicked, as coordinates elsewhere do */
+    function linkSpot(node) {
+        if (!node || node.querySelector('[data-orefarer-spot]')) return;
+        const text = node.textContent;
+        const found = /(?<= at )(-?\d+), (-?\d+)/.exec(text);
+        if (!found) return;
+        const spot = coordinates({ x: Number(found[1]), y: Number(found[2]) });
+        spot.setAttribute('data-orefarer-spot', '');
+        // Spelled out, as our stylesheet does not reach into the game's page
+        spot.style.cssText = 'text-decoration:underline dotted;cursor:pointer';
+        // Not to be taken by the game as a click on whatever it sits in
+        spot.addEventListener('click', (event) => {
+            event.preventDefault();
+            event.stopPropagation();
+        });
+        node.textContent = '';
+        node.append(text.slice(0, found.index), spot, text.slice(found.index + found[0].length));
+    }
+
     /** Coordinates that highlight their tile when clicked */
     function coordinates({ x, y }) {
         const node = element('span', {
@@ -5822,29 +6023,47 @@
             cargo
                 ? (Math.min(cargo, entry.mass) * entry.quality).toFixed(1)
                 : unknown('Your cargo size has not been seen yet');
-        // Credits for each minute of flying there and mining one hold of it, sold to the best buy order
+        // Credits for each minute of flying there and mining one hold of it, sold to the best buy order, less the
+        // drones' fuel while you do
         const lasers = new Map(); // Material -> your best laser's rate for it, fitted or not
+        const fuelPrice = anyPrice(`refined:${data.mining?.fuelType}`)?.price ?? null;
+        const stationsFor = new Map(); // Spot -> the nearest drop-off and its distance
+        const fuelFor = (entry, rate, seconds) => {
+            const option = options.get(entry);
+            const key = `${entry.x},${entry.y}`;
+            if (!option && !stationsFor.has(key)) {
+                stationsFor.set(key, dropOffChoices(entry).sort((a, b) => a.distance - b.distance)[0] ?? null);
+            }
+            const station = option?.station ?? stationsFor.get(key);
+            if (!station) return 0;
+            const burn = drones
+                .filter((drone) => station.distance <= drone.range)
+                .reduce((total, drone) => total + (drone.qty * drone.burn) / drone.seconds, 0);
+            const carried = hauling(drones, station.distance);
+            // Drones that keep up only fly as often as the digging needs
+            return burn && carried > 0 ? burn * Math.min(1, rate / carried) * seconds : 0;
+        };
         const earnings = new Map(
             rows.map((entry) => {
                 const material = entry.material.replace(/ /g, '_');
                 if (entry.recipe) return [entry, { why: 'Not worked out for alloys.' }];
                 if (!(cargo > 0) || !(data.mining?.flightSeconds > 0)) {
-                    return [entry, { why: 'Your ship has not been seen yet.' }];
+                    return [entry, { why: 'The ship you are flying has no cargo hold, or has not been seen yet.' }];
                 }
                 if (!lasers.has(material)) lasers.set(material, ownRate(material));
                 const rate = lasers.get(material);
                 if (!(rate > 0)) return [entry, { why: `No ${words(material)} laser of yours has been seen.` }];
-                // Ore is priced by what it refines into, so both kinds of order are per m³ of the same thing
-                const [best] = ['raw', 'refined']
-                    .map((kind) => ({ kind, price: priceOf(`${kind}:${material}`, 'buy') }))
-                    .filter((offer) => offer.price !== null)
-                    .sort((a, b) => b.price - a.price);
+                const best = bestOffer(material);
                 if (!best) return [entry, { why: `No buy order seen for ${words(material)}. Open the market in the game.` }];
                 const ore = Math.min(cargo, entry.mass);
-                const fly = entry.distance > 0 ? travel(data.position, entry).seconds : 0;
+                const { direct: fly, sling } = entry.distance > 0 ? travel(data.position, entry) : { direct: 0, sling: null };
                 const seconds = fly + ore / rate;
                 const value = ore * entry.quality * best.price;
-                return [entry, { ...best, material, fly, seconds, value, perMinute: value / (seconds / 60) }];
+                const fuel = fuelFor(entry, rate, ore / rate);
+                const cost = fuelPrice === null ? null : fuel * fuelPrice;
+                const perMinute = (value - (cost ?? 0)) / (seconds / 60);
+                const slung = sling ? (value - (cost ?? 0)) / ((sling.seconds + ore / rate) / 60) : null;
+                return [entry, { ...best, material, fly, seconds, value, fuel, cost, perMinute, slung }];
             })
         );
         const earningCell = (entry) => {
@@ -5862,10 +6081,33 @@
                     top
                         ? `That order was for ${amount(top.quantity)} m³ when its book was seen, ${duration(top.age)} ago.`
                         : 'How much that order is for is not known; it may be less than a hold.',
+                    found.fuel > 0
+                        ? found.cost === null
+                            ? `Drone fuel, ${found.fuel.toFixed(2)} m³, is not taken off: no price seen for it.`
+                            : `Less ${credits(found.cost)} C of drone fuel (${found.fuel.toFixed(2)} m³).`
+                        : 'No drone fuel: none would be carrying it.',
+                    ...(found.slung === null
+                        ? []
+                        : [`By slingshot it would be ${credits(found.slung)} C/min, not counting the silver coin.`]),
                     `Prices ${duration(serverNow() - data.pricesAt)} old.`,
-                    'Before fees, fuel and refining time. Estimated by the tracker.',
+                    'Before fees and refining time. Estimated by the tracker.',
                 ].join('\n'),
             });
+        };
+        // Flying straight, with the slingshot time under it rather than in place of it, as a launch costs a coin
+        const slingFlightCell = (entry) => {
+            const straight = flightCell(entry.distance);
+            const sling = entry.distance > 0 && data.mining ? travel(data.position, entry).sling : null;
+            if (!sling) return straight;
+            const note = element('div', {
+                className: 'explained muted',
+                textContent: `sling ${duration(sling.seconds)}`,
+                title: [
+                    `By slingshot: ${slingRoute(sling)}.`,
+                    `It costs 1 silver coin; you had ${data.mining.coins} when last seen.`,
+                ].join('\n'),
+            });
+            return element('span', {}, [element('div', {}, [straight]), note]);
         };
         const nearest = (a, b) => (a.distance ?? 0) - (b.distance ?? 0) || b.quality - a.quality;
         const refined = (entry) => (cargo ? Math.min(cargo, entry.mass) * entry.quality : 0);
@@ -5877,7 +6119,7 @@
             },
             mass: { arrow: '▼', order: (a, b) => b.mass - a.mass },
             quality: { arrow: '▼', order: (a, b) => b.quality - a.quality },
-            at: { arrow: '▲', order: (a, b) => a.x - b.x || a.y - b.y },
+            at: { arrow: '▲', order: nearest },
             distance: { arrow: '▲', order: nearest },
             flight: { arrow: '▲', order: nearest },
             yield: { arrow: '▼', order: (a, b) => refined(b) - refined(a) },
@@ -5917,7 +6159,7 @@
                 `${(entry.quality * 100).toFixed(1)}%`,
                 coordinates(entry),
                 distanceCell(entry.distance),
-                flightCell(entry.distance),
+                slingFlightCell(entry),
                 yielded(entry),
                 earningCell(entry),
                 ageCell(entry.seenAt),
@@ -5945,14 +6187,19 @@
             heading('material', 'Material', 'Sorts ∞ (nonstop) deposits to the top, then ≈∞, each with those ready now first and dim last. Then by name'),
             heading('mass', 'Mass', 'm³ left in the deposit'),
             heading('quality', 'Quality', 'Share of the ore that refines into material'),
-            heading('at', 'At', 'Map coordinates (x, y)'),
+            heading('at', 'At', 'Map coordinates (x, y). Sorts by distance from where you are now'),
             heading('distance', 'Dist', 'Distance from where you are now'),
-            heading('flight', 'Flight', 'Flying time from where you are now with your current engine'),
+            heading(
+                'flight',
+                'Flight',
+                'Flying time straight from where you are now with your current engine. A second figure is by slingshot, ' +
+                    'for 1 silver coin, shown when that is clearly quicker'
+            ),
             heading('yield', 'Yield', `Refined m³ from filling an empty hold (${cargo ?? '?'} m³) with this ore`),
             heading(
                 'rate',
                 'C/min',
-                'Credits a minute: flying there and mining one hold, sold to the best buy order, raw or refined'
+                'Credits a minute: flying there and mining one hold, sold to the best buy order, raw or refined, less drone fuel'
             ),
             heading('seen', 'Seen', 'How long since the game last sent this asteroid'),
         ];

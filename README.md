@@ -6,14 +6,16 @@ production and what your asteroids hold, and helps plan mining, hauling and craf
 - **Production:** jobs at each station and the time left.
 - **Asteroids:** deposits you have seen, sortable, with a map outline for the one you click. ∞ marks those your drones
   can keep up with nonstop (≈∞ if they nearly can, with how long it lasts; dim if you do not own the laser for it).
-  C/min is what one hold of a deposit earns for each minute of flying and mining, at the best buy order. Alloy deposits
-  are listed too, with their quality, without needing the alloy laser.
+  C/min is what one hold of a deposit earns for each minute of flying and mining, at the best buy order, less drone fuel, flying
+  straight. Flight shows the slingshot time under the straight one where that is clearly quicker. At and Dist sort
+  nearest or farthest. Alloy deposits are listed too, with their quality, without needing the alloy laser.
 - **Map:** an overview of what you have seen, which zooms out further than the game.
 - **Stations:** services and storage.
 - **Drones:** how far out drones can haul nonstop.
 - **Craft:** materials, parts and total build time for an item you search for, and where to mine what you are short of,
   counting your lasers, drones, hold and slingshots. Where your hold fills first, it shows how long all of it takes:
   by unloading and coming back, or by finishing somewhere that does not stop, whichever is quicker.
+  For a ship whose blueprint you do not have, it adds the design packages and fee for making one, with the steps.
 - **Laser warning:** when you set off for something your fitted laser cannot mine, with where your spare is. Not for
   asteroids last seen over 12 hours ago.
 - **Craft log:** the same for everything you have added, counting your stock once. ⚙ Settings chooses whether market goods ready to
