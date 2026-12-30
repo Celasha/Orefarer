@@ -14,12 +14,15 @@ production and what your asteroids hold, and helps plan mining, hauling and craf
 - **Craft:** materials, parts and total build time for an item you search for, and where to mine what you are short of,
   counting your lasers, drones, hold and slingshots. Where your hold fills first, it shows how long all of it takes:
   by unloading and coming back, or by finishing somewhere that does not stop, whichever is quicker.
-- **Laser warning:** when you set off for something your fitted laser cannot mine, with where your spare is.
+- **Laser warning:** when you set off for something your fitted laser cannot mine, with where your spare is. Not for
+  asteroids last seen over 12 hours ago.
 - **Craft log:** the same for everything you have added, counting your stock once. ⚙ Settings chooses whether market goods ready to
   collect or listed for sale count as yours.
 - **Inventory:** everything it has seen that is yours, where it is, and what it would sell for.
 - **Now:** what has stopped or is about to, what is ready to collect, idle machines and open daily tasks. For a
   task to post sell orders, how much yield to list and where, and the ore that takes.
+- **New project notices:** what it pays, how much is still open to you, how that compares with the market, and the
+  flight there.
 - **Recipe cards:** for something made of parts, the total of each refined material it takes from scratch.
 - **Projects:** under each payment on a project's needed tiles, what delivering one gains over selling its materials,
   and per hour of making it.
@@ -32,6 +35,7 @@ production and what your asteroids hold, and helps plan mining, hauling and craf
   book you have opened.
 - **Settings:** among other things, asking prices or buy orders for every credit figure, and which finished station jobs
   pop up a notice.
+- **Map tooltips:** the flying time to the tile under your cursor, and by slingshot where that is quicker.
 - **Map:** a glow on where you are flying, hotspot names and an outline of how far one flight can go.
 - **Ships:** the ships you own, where they are and what is fitted. The Craft tab can plan building one.
 - **Skills:** Captain XP to your target level, measured from your own flights, and where to fly next to cross the most new space.

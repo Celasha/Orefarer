@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Orefarer Tracker
 // @namespace    orefarer-tools
-// @version      1.21.0
+// @version      1.22.0
 // @description  Tracks your production jobs and asteroid deposits, and plans drone hauling. Sends nothing to the game. Optionally presses max in the refine dialog (off by default).
 // @author       Celasha and Claude, thank you to Bromancing_Llama, creator of the Orefarer Tools wiki and calculators
 // @license      CC-BY-NC-SA-4.0
@@ -21,7 +21,7 @@
 (function () {
     'use strict';
 
-    const VERSION = '1.21.0'; // Shown under Settings. Keep the same as @version above
+    const VERSION = '1.22.0'; // Shown under Settings. Keep the same as @version above
     const DATA_KEY = 'orefarerTracker.data';
     const UI_KEY = 'orefarerTracker.ui';
     const SERVICES = { refiners: 'Refine', '3d_printers': 'Print', factories: 'Fabricate' };
@@ -644,6 +644,27 @@
         return copy;
     }
 
+    // Projects as the game lists them, keeping only what pay and need are worked out from
+    const PROJECT_FIELDS = [
+        'id', 'x', 'y', 'type', 'status', 'createdAt', 'stationName', 'requirements', 'remaining', 'delivered',
+        'incoming', 'inputKinds', 'referencePrices', 'payoutMultiplier', 'payoutMultipliers', 'objectives',
+        'uraniumPilotLimit', 'pilotUraniumDelivered',
+    ];
+    const keptProject = (project) =>
+        Object.fromEntries(PROJECT_FIELDS.filter((key) => project?.[key] !== undefined).map((key) => [key, project[key]]));
+
+    /** Projects arrive whole in a list, and afterwards as changes to it */
+    function readProjects(list, operations) {
+        if (Array.isArray(list)) data.projects = list.map(keptProject);
+        for (const operation of operations ?? []) {
+            if (operation.path?.[0] !== 'communalProjects') continue;
+            const whole = operation.op === 'set' && operation.path.length === 2;
+            const change = whole ? { ...operation, value: keptProject(operation.value) } : operation;
+            // One at a time: a change to something not kept does not fit, and must not lose the rest
+            data.projects = patched({ communalProjects: data.projects ?? [] }, [change])?.communalProjects ?? data.projects;
+        }
+    }
+
     function readJobPatch(operations) {
         // Closing a station panel removes every job and then empties the list. That is not collection.
         const emptied = new Set(
@@ -1093,7 +1114,7 @@
                 .reverse()
                 .map((flight) =>
                     row([
-                        `${flight.from.x}, ${flight.from.y}`,
+                        `${+flight.from.x.toFixed(1)}, ${+flight.from.y.toFixed(1)}`,
                         `${+flight.to.x.toFixed(1)}, ${+flight.to.y.toFixed(1)}`,
                         flight.distance.toFixed(1),
                         `+${flight.captain}`,
@@ -1419,6 +1440,7 @@
         }
         for (const location of Object.values(body.locations ?? {})) readLocation(location);
         if (message.locationPatch) readLocationPatch(message.locationPatch);
+        readProjects(body.communalProjects, message.collectionPatch);
         if (Array.isArray(message.collectionPatch)) {
             readJobPatch(message.collectionPatch);
             readMarketPatch(message.collectionPatch);
@@ -1497,7 +1519,8 @@
     /** Everything known to be yours, by item: how much is stored, in use, listed and being made */
     function inventory() {
         const items = new Map();
-        const add = (column, place, kind, id, quantity, quality) => {
+        // 'at' is where it is for the lines under an item, where the columns already say listed or being made
+        const add = (column, place, kind, id, quantity, quality, at = place) => {
             if (!id || !(quantity > 0)) return;
             const key = `${kind}:${id}`;
             if (!items.has(key)) {
@@ -1506,7 +1529,7 @@
             const item = items.get(key);
             item[column] += quantity;
             if (kind === 'raw') item.yields += quantity * (quality ?? 0);
-            item.places.push({ column, place, quantity, quality });
+            item.places.push({ column, place, quantity, quality, at });
         };
         const mining = data.mining ?? {};
         for (const slot of mining.slots ?? []) {
@@ -1515,7 +1538,7 @@
         for (const station of Object.values(data.stations)) {
             const name = station.name ?? 'Unknown station';
             const from = (column, list, place) => {
-                for (const item of list ?? []) add(column, place, item.kind, item.id, item.amount, item.quality);
+                for (const item of list ?? []) add(column, place, item.kind, item.id, item.amount, item.quality, name);
             };
             from('stored', station.storage, name);
             from('stored', station.ready, `${name} market, ready to collect`);
@@ -1528,7 +1551,7 @@
         for (const job of Object.values(data.jobs)) {
             const station = data.stations[job.stationId]?.name ?? 'Unknown station';
             const kind = job.kind === 'refine' ? 'refined' : 'printed';
-            add('making', `In production at ${station}`, kind, job.itemId, Number(job.amount));
+            add('making', `In production at ${station}`, kind, job.itemId, Number(job.amount), undefined, station);
         }
         return [...items.values()];
     }
@@ -1667,8 +1690,13 @@
 
         const itemRows = (item) => {
             const openKey = `${item.group ?? ''}|${item.key}`;
-            const name = element('span', { textContent: itemName(item), title: 'Click to show where it is' });
-            name.style.cursor = 'pointer';
+            // By place, the group already says where
+            const arrow = byPlace ? '' : openItems.has(openKey) ? '▾ ' : '▸ ';
+            const name = element('span', {
+                textContent: `${arrow}${itemName(item)}`,
+                title: byPlace ? '' : openItems.has(openKey) ? '▾ Click to fold away where it is' : '▸ Click to show where it is',
+            });
+            name.style.cursor = byPlace ? '' : 'pointer';
             name.addEventListener('click', () => {
                 if (!openItems.delete(openKey)) openItems.add(openKey);
                 render();
@@ -1690,14 +1718,34 @@
                 number(money(item, 'sell')),
             ]);
             if (byPlace || !openItems.has(openKey)) return [main];
-            const places = item.places.map(({ place, quantity, quality }) =>
-                element('div', {
-                    textContent:
-                        `${place}: ${count(quantity)}` +
-                        (item.kind === 'raw' ? ` at ${((quality ?? 0) * 100).toFixed(1)}%` : ''),
-                })
-            );
-            return [main, element('tr', {}, [element('td', { colSpan: keys.length, className: 'muted detail' }, places)])];
+            // A line for each place, under the same columns. Ore of another quality gets its own
+            const lines = new Map();
+            for (const { column, at, quantity, quality } of item.places) {
+                const key = `${at}|${item.kind === 'raw' ? quality : ''}`;
+                if (!lines.has(key)) {
+                    const empty = { total: 0, stored: 0, used: 0, listed: 0, making: 0, yields: 0 };
+                    lines.set(key, { key: item.key, kind: item.kind, at, quality, ...empty });
+                }
+                const line = lines.get(key);
+                line.total += quantity;
+                line[column] += quantity;
+                if (item.kind === 'raw') line.yields += quantity * (quality ?? 0);
+            }
+            const places = [...lines.values()]
+                .sort((a, b) => b.total - a.total)
+                .map((line) =>
+                    element('tr', { className: 'where muted' }, [
+                        element('td', {
+                            textContent:
+                                line.at + (item.kind === 'raw' ? ` at ${((line.quality ?? 0) * 100).toFixed(1)}%` : ''),
+                        }),
+                        number(count(line.total)),
+                        ...split.map((field) => number(count(line[field]))),
+                        number(money(line, 'buy')),
+                        number(money(line, 'sell')),
+                    ])
+                );
+            return [main, ...places];
         };
 
         const groupOf = {
@@ -2311,7 +2359,21 @@
         // Always shown to two places
         const pays = Number(shown.replace(/\D/g, '')) / 100;
         const worth = printed ? valuation(id) : null;
-        const cost = printed ? worth.cost : priceOf(`refined:${id}`, ui.profitAt);
+        // With no price on the side you value things at, the other one is better than nothing, and said so
+        let stoodIn = false;
+        const either = (material) => {
+            const found = anyPrice(`refined:${material}`);
+            stoodIn ||= found !== null && found.side !== ui.profitAt;
+            return found?.price ?? null;
+        };
+        const parts = printed && worth.cost === null ? Object.entries(worth.materials) : [];
+        const fallback = parts.map(([material, needed]) => [either(material), needed]);
+        const cost = printed
+            ? worth.cost ??
+              (fallback.length && fallback.every(([price]) => price !== null)
+                  ? fallback.reduce((total, [price, needed]) => total + price * needed, 0)
+                  : null)
+            : either(id);
         const profit = cost === null ? null : pays - cost;
         const hour = printed && profit !== null ? profit / (worth.seconds / 3600) : null;
         const unit = printed ? 'item' : 'm³';
@@ -2325,10 +2387,11 @@
             const missing = printed ? worth.missing.join(', ') : words(id);
             lines.push(`No ${sideName()} seen for ${missing}, so there is no profit figure.`);
         } else {
+            const at = stoodIn
+                ? `the ${ui.profitAt === 'buy' ? 'asking price, as there is no buy order' : 'best buy order, as none is for sale'}`
+                : `the ${sideName()}`;
             lines.push(
-                printed
-                    ? `The materials would fetch ${sum(cost)} at the ${sideName()}.`
-                    : `It would fetch ${sum(cost)} at the ${sideName()}.`,
+                printed ? `The materials would fetch ${sum(cost)} at ${at}.` : `It is priced ${sum(cost)} at ${at}.`,
                 `${gain(profit)} for each ${unit}` +
                     (hour === null ? '.' : `, ${gain(hour)} per hour of ${duration(worth.seconds)} making it.`),
                 `${gain(profit * remaining)} for all ${amount(remaining)} still needed.`
@@ -2441,6 +2504,101 @@
             note(row, text, title, 'grid-column:1/-1;text-align:right;font-size:11px;white-space:nowrap;cursor:help');
             const added = row.querySelector(':scope > [data-orefarer-note]');
             if (added) added.style.color = stale ? '#ffd98a' : '#8b95a5';
+        }
+    }
+
+    /** The price on the side you value things at, or else the other one: { price, side }, or null */
+    function anyPrice(key) {
+        const sides = [ui.profitAt, ui.profitAt === 'buy' ? 'sell' : 'buy'];
+        for (const side of sides) {
+            const price = priceOf(key, side);
+            if (price !== null) return { price, side };
+        }
+        return null;
+    }
+
+    // ---- What a new project pays, on the game's notice of it
+
+    /** The open project at the spot a notice names, the newest if there are several */
+    const projectAt = (x, y) =>
+        (data.projects ?? [])
+            .filter((project) => project.x === x && project.y === y && project.status === 'open')
+            .sort((a, b) => (b.createdAt ?? 0) - (a.createdAt ?? 0))[0];
+
+    /** What one of a required item earns, as the game's tile has it, or null */
+    function projectRate(project, item) {
+        const listed = project.objectives?.find((objective) => objective.itemId === item)?.rate;
+        if (listed !== undefined) return Number(listed);
+        const reference = Number(project.referencePrices?.[item]);
+        const times = project.payoutMultipliers?.[item] ?? project.payoutMultiplier ?? 1.1;
+        return reference > 0 ? reference * times * (project.type === 'maintenance' ? 2 : 1) : null;
+    }
+
+    function projectNoticeLines(project) {
+        const lines = [];
+        const two = (value) => value.toLocaleString(undefined, { maximumFractionDigits: 2 });
+        for (const item of Object.keys(project.requirements ?? {}).slice(0, 3)) {
+            const pays = projectRate(project, item);
+            if (pays === null) continue;
+            const kind = project.inputKinds?.[item] ?? (RECIPES[item] ? 'printed' : 'refined');
+            const unit = kind === 'printed' ? '' : ' m³';
+            const remaining = Number(
+                project.remaining?.[item] ?? project.requirements[item] - (project.delivered?.[item] ?? 0)
+            );
+            const incoming = Number(project.incoming?.[item] ?? 0);
+            const open = Math.max(0, remaining - incoming);
+            const mine =
+                item === 'uranium' && project.uraniumPilotLimit > 0
+                    ? Math.max(0, project.uraniumPilotLimit - (project.pilotUraniumDelivered ?? 0))
+                    : Infinity;
+            const yours = Math.min(open, mine);
+            lines.push(`Pays ${two(pays)} C per ${kind === 'printed' ? '' : 'm³ '}${words(item)}`);
+            lines.push(
+                `${mine < open ? 'Your limit' : 'Still open'}: ${amount(yours)}${unit} = ${credits(yours * pays)} C` +
+                    (incoming > 0 ? ` (${amount(incoming)}${unit} incoming)` : '')
+            );
+            const market = kind === 'raw' ? null : anyPrice(`${kind}:${item}`);
+            if (market) {
+                const gain = pays - market.price;
+                lines.push(
+                    `${market.side === 'buy' ? 'Best bid' : 'Asking'} ${two(market.price)}: ` +
+                        `${gain > 0 ? '+' : ''}${two(gain)} ${kind === 'printed' ? 'each' : 'per m³'}`
+                );
+            }
+            const spot =
+                kind === 'refined' && yours > 0 && data.mining && LASER_ORES.concat('water').includes(item)
+                    ? bestSpot(item, yours)
+                    : null;
+            if (spot?.whole) {
+                const { x, y } = spot.way.deposit;
+                lines.push(
+                    `Mine at ${x}, ${y}: ${duration(spot.seconds)}, ${credits((yours * pays) / (spot.seconds / 60))} C/min`
+                );
+            }
+        }
+        const from = shipNow();
+        if (lines.length && from && data.mining?.flightSeconds > 0) {
+            lines.push(`Flight ${duration(travel(from, project).seconds)}`);
+        }
+        return lines;
+    }
+
+    function showProjectNotices() {
+        for (const copy of document.querySelectorAll('.level-notice-copy')) {
+            const title = copy.querySelector(':scope > span')?.textContent ?? '';
+            const [, x, y] = /\((-?\d+), (-?\d+)\)/.exec(copy.querySelector(':scope > strong')?.textContent ?? '') ?? [];
+            const project = /new .*project/i.test(title) && x !== undefined ? projectAt(Number(x), Number(y)) : null;
+            const lines = project ? projectNoticeLines(project) : [];
+            note(
+                copy,
+                lines.join('\n'),
+                'From the tracker. The price compared is what you would pay or forgo for the goods: the price you value ' +
+                    'things at (⚙ Settings), or the other if there is none. Before fees, fuel and refining time; others ' +
+                    'can deliver first. Flight is from where your ship is now.',
+                // Spelled out, as the notice styles its own spans as headings
+                'white-space:pre-line;font-size:12px;font-weight:400;letter-spacing:0;line-height:1.45;' +
+                    'color:var(--color-text-muted);cursor:help'
+            );
         }
     }
 
@@ -2800,6 +2958,7 @@
         .inventory th:last-child, .inventory td:last-child { padding-right: 6px; }
         .inventory tr.item:hover td { background: #1f252e; }
         .inventory tr.item td:first-child { padding-left: 18px; }
+        .inventory tr.where td:first-child { padding-left: 34px; }
         .inventory tr.group td { background: #222a36; font-weight: bold; cursor: pointer; padding-top: 4px; padding-bottom: 4px; }
         .inventory td.detail { padding-left: 30px; }
         .explained { text-decoration: underline dotted; cursor: help; }
@@ -2974,7 +3133,7 @@
             setting(
                 'warnLaser',
                 'Warn when your laser cannot mine where you are flying',
-                'Goes by what your craft log is short of on that asteroid, or else its main ore. Only asteroids the tracker has seen.'
+                'Goes by what your craft log is short of on that asteroid, or else its main ore. Only asteroids seen in the last 12 hours.'
             ),
             setting(
                 'hideTimeUntilFull',
@@ -3707,6 +3866,8 @@
     /** What you are likely flying there for, if nothing fitted can mine it: a shortage on your craft log, or the main ore */
     function missingLaser(to) {
         const asteroid = Object.values(data.asteroids).find((entry) => entry.x === to.x && entry.y === to.y);
+        // Not seen for this long, it may well be gone, and you may just be exploring
+        if (asteroid && serverNow() - asteroid.seenAt > STALE) return null;
         const deposits = (asteroid?.deposits ?? [])
             .filter((deposit) => deposit.mass >= MIN_MASS)
             .map((deposit) => ({ ...deposit, id: deposit.material.replace(/ /g, '_') }))
@@ -4959,6 +5120,14 @@
         return { list: list / 100, raw: raw / 100 };
     }
 
+    /** What digging an amount of yield means: the ore, how long and where, at the best spot seen. null if none is */
+    function digAdvice(material, short) {
+        const spot = data.mining && short > 0 ? bestSpot(material, short) : null;
+        if (!spot?.whole) return null;
+        const { x, y, quality } = spot.way.deposit;
+        return `mine ${Math.ceil(short / quality).toLocaleString()} m³ ore at ${x}, ${y} (~${duration(spot.seconds)})`;
+    }
+
     /**
      * Where to post a sell order for the yield a task still wants, from what you hold. One station with enough if
      * there is one, the nearest first; or else one order at each until it is covered.
@@ -4992,7 +5161,7 @@
         const short = Math.max(0, left - aboard);
         const parts = orders.map((order) => `list ${amount(order.list)} at ${order.name} (${amount(order.raw)} ore)`);
         if (aboard > 0) parts.push(`unload your cargo's ${amount(aboard)} of yield`);
-        if (short > 0.005) parts.push(`mine ${amount(short)} more yield`);
+        if (short > 0.005) parts.push(digAdvice(material, short) ?? `mine ${amount(short)} more yield`);
         const lines = [
             `In the sell order form, type the yield: ${amount(need)} m³ is still wanted. The ore figure is what the ` +
                 'game will take from storage there, lowest quality first.',
@@ -5026,10 +5195,16 @@
         const plan = sellPlan(material, need);
         const title = [...lines, '', ...plan.lines].join('\n');
         if (!(short > 0) || (ore !== null && !(ore > 0))) return { text: ' ✓ enough ore to sell', title, ready: true, ore: 0 };
+        // Not mining it now. With no spot to reckon by, only say something if it is not just the task over again
+        const elsewhere = ore === null ? digAdvice(material, short) : null;
         const text =
-            ore === null
-                ? ` · mine ${amount(short)} m³ of yield`
-                : ` · mine ${Math.ceil(ore)} m³ more ore` + (rate ? ` (~${duration(ore / rate)})` : '');
+            ore !== null
+                ? ` · mine ${Math.ceil(ore)} m³ more ore` + (rate ? ` (~${duration(ore / rate)})` : '')
+                : elsewhere
+                  ? ` · ${elsewhere}`
+                  : held > 0
+                    ? ` · ${amount(short)} m³ of yield short`
+                    : '';
         return { text, title, ready: false, ore };
     }
 
@@ -5498,6 +5673,34 @@
         mapping = ui.showHotspots || ui.showRange || (ui.showDestination && Boolean(destination()));
         drawMapExtras();
         if (mapping) requestAnimationFrame(followMap);
+    }
+
+    /** Adds the flying time from where the ship is to the game's tooltip for the tile under the cursor */
+    function showFlightTime() {
+        for (const tip of document.querySelectorAll('.map-hover-dialog')) {
+            // The game's own words, without ours
+            const words_ = [...tip.childNodes]
+                .filter((node) => node.dataset?.orefarerNote === undefined)
+                .map((node) => node.textContent)
+                .join(' ');
+            const [, x, y] = /\((-?\d+), (-?\d+)\)/.exec(words_) ?? [];
+            const from = shipNow();
+            let text = '';
+            if (x !== undefined && from && data.mining?.flightSeconds > 0) {
+                const to = { x: Number(x), y: Number(y) };
+                const distance = Math.hypot(to.x - from.x, to.y - from.y);
+                const { direct, sling } = travel(from, to);
+                if (distance > 0) {
+                    text = `Flight: ${duration(direct)}`;
+                    if (distance > (FLIGHT_LIMIT[data.mining.shipTier] ?? 50)) text += ', too far for one flight';
+                    if (sling) {
+                        const coin = data.mining.coins >= 1 ? '' : ', needs a silver coin';
+                        text += `\n${duration(sling.seconds)} by slingshot${coin}`;
+                    }
+                }
+            }
+            note(tip, text, '', 'display:block;white-space:pre-line;opacity:.85');
+        }
     }
 
     /** Outlines the target tile, or says which way to move the map to reach it */
@@ -6251,7 +6454,7 @@
             node.setAttribute('data-orefarer-note', '');
             // Its own row. The box ignores the mouse except on buttons, so the tooltip needs it switched back on
             node.style.cssText =
-                'flex-basis:100%;display:grid;grid-template-columns:max-content 1fr;gap:2px 14px;margin:4px 0;' +
+                'flex-basis:100%;max-width:100%;box-sizing:border-box;display:grid;grid-template-columns:max-content 1fr;gap:2px 14px;margin:4px 0;' +
                 'padding:6px 10px;border:1px solid #39414f;border-radius:4px;pointer-events:auto;cursor:help';
         }
         // Rebuilt only on a change, so that the tooltip is not lost while you read it
@@ -6419,6 +6622,8 @@
             showRefineTimes();
             showProjectProfit();
             showBuyRates();
+            showFlightTime();
+            showProjectNotices();
         }).observe(document.body, {
             childList: true,
             subtree: true,
@@ -6558,6 +6763,8 @@
             showTileProfit();
             showProjectProfit();
             showBuyRates();
+            showFlightTime();
+            showProjectNotices();
             showMarketStock();
             showMaxButton();
             showRefineTimes();
