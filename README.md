@@ -25,7 +25,7 @@ production and what your asteroids hold, and helps plan mining, hauling and craf
   asteroids last seen over 12 hours ago.
 - **Craft log:** the same for everything you have added, counting your stock once. ⚙ Settings chooses whether market goods ready to
   collect or listed for sale count as yours.
-- **Inventory:** everything it has seen that is yours, your home equipment and crystal holds included, where it is, and what it would sell for.
+- **Inventory:** everything it has seen that is yours, your home equipment, crystal and blueprint holds included, where it is, and what it would sell for.
 - **Now:** what has stopped or is about to, what is ready to collect, idle machines and open daily tasks. For a
   task to post sell orders, how much yield to list and where, and the ore that takes.
 - **New project notices:** what it pays, how much is still open to you, how that compares with the market, and the

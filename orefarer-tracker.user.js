@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Orefarer Tracker
 // @namespace    orefarer-tools
-// @version      1.25.0
+// @version      1.25.1
 // @description  Tracks your production jobs and asteroid deposits, and plans drone hauling. Sends nothing to the game. Optionally presses max in the refine dialog, and shares asteroid sightings with a map server you run (both off by default).
 // @author       Celasha and Claude, thank you to Bromancing_Llama, creator of the Orefarer Tools wiki and calculators
 // @license      CC-BY-NC-SA-4.0
@@ -21,7 +21,7 @@
 (function () {
     'use strict';
 
-    const VERSION = '1.25.0'; // Shown under Settings. Keep the same as @version above
+    const VERSION = '1.25.1'; // Shown under Settings. Keep the same as @version above
     const DATA_KEY = 'orefarerTracker.data';
     const UI_KEY = 'orefarerTracker.ui';
     const SERVICES = { refiners: 'Refine', '3d_printers': 'Print', factories: 'Fabricate' };
@@ -922,7 +922,11 @@
                     .map((part) => part.id),
             })),
             // Blueprints kept in your home station's blueprint hold
-            blueprints: (self.home?.blueprintHold ?? []).map((entry) => entry.itemId ?? entry.materialId),
+            blueprints: (self.home?.blueprintHold ?? []).map((entry) => ({
+                kind: entry.kind ?? 'printed',
+                id: entry.itemId ?? entry.materialId,
+                amount: Number(entry.amount) || 1,
+            })),
             // Crystals kept in your home station's crystal hold
             crystals: (self.home?.crystalHold ?? []).map((entry) => ({
                 kind: entry.kind ?? 'printed',
@@ -2014,9 +2018,10 @@
             add('stored', 'Ship cargo', slot.kind, slot.itemId, slot.amount, slot.quality);
         }
         for (const item of mining.equipment ?? []) {
-            add('stored', 'Home equipment hold', item.kind, item.id, item.amount);
+            add('stored', homePlace(), item.kind, item.id, item.amount);
         }
-        for (const item of mining.crystals ?? []) add('stored', 'Home crystal hold', item.kind, item.id, item.amount);
+        for (const item of mining.crystals ?? []) add('stored', homePlace(), item.kind, item.id, item.amount);
+        for (const item of homeBlueprints()) add('stored', homePlace(), item.kind, item.id, item.amount);
         for (const station of Object.values(data.stations)) {
             const name = station.name ?? 'Unknown station';
             const from = (column, list, place) => {
@@ -3624,6 +3629,14 @@
         if (HULLS[id]) return HULLS[id][2];
         if (DRONES[id]) return DRONES[id].name;
         const titled = (text) => text.replace(/_/g, ' ').replace(/\b[a-z]/g, (letter) => letter.toUpperCase());
+        // As the game names them: blueprint_<model>[__<specialisation>] is "<Specialisation> <Model> Blueprint"
+        const [, design, focus] = /^blueprint_(.+?)(?:__(.+))?$/.exec(id ?? '') ?? [];
+        if (design) {
+            const special = (kind) =>
+                ({ ore_silo: 'Ore Silo', industrial_warehouse: 'Refined Materials Depot', water: 'Ice' })[kind] ??
+                (kind.startsWith('fuelless_') ? `${special(kind.slice(9))} Fuelless` : titled(kind));
+            return `${focus ? `${special(focus)} ` : ''}${words(design)} Blueprint`;
+        }
         const [, base, level] = /^(.+)_t(\d)$/.exec(id) ?? [];
         if (base) return `T${level} ${titled(base.replace(/^drone_design/, 'shuttle_design'))}`;
         return titled(String(id ?? 'unknown'));
@@ -4202,8 +4215,16 @@
         }
         const places = ['your cargo'];
         if (data.mining?.equipment?.length) {
-            for (const item of data.mining.equipment) add('Home equipment hold', item.kind, item.id, item.amount);
+            for (const item of data.mining.equipment) add(homePlace(), item.kind, item.id, item.amount);
             places.push('your home equipment hold');
+        }
+        if (data.mining?.crystals?.length) {
+            for (const item of data.mining.crystals) add(homePlace(), item.kind, item.id, item.amount);
+            places.push('your home crystal hold');
+        }
+        if (homeBlueprints().length) {
+            for (const item of homeBlueprints()) add(homePlace(), item.kind, item.id, item.amount);
+            places.push('your home blueprint hold');
         }
         for (const station of Object.values(data.stations)) {
             const name = station.name ?? 'Unknown station';
@@ -4283,11 +4304,10 @@
         return Object.entries(counts).map(([hull, count]) => {
             // Possibly specialised: blueprint_<hull>__<kind>
             const isBlueprint = (id) => id === `blueprint_${hull}` || id?.startsWith(`blueprint_${hull}__`);
-            const have =
-                (data.mining?.blueprints ?? []).filter(isBlueprint).length +
-                owned
-                    .filter((item) => isBlueprint(item.id))
-                    .reduce((sum, item) => sum + item.stored + item.listed, 0);
+            // The home blueprint hold is part of the inventory
+            const have = owned
+                .filter((item) => isBlueprint(item.id))
+                .reduce((sum, item) => sum + item.stored + item.listed, 0);
             const [type, tier] = HULLS[hull];
             const source = Object.keys(HULLS).find((id) => HULLS[id][0] === type && HULLS[id][1] === tier - 1);
             const family = ['porter', 'boomerang', 'tender'].includes(type) ? 'drone' : 'ship';
@@ -5434,13 +5454,22 @@
         return node;
     }
 
+    /** Your home blueprint hold. Data saved before 1.25.1 kept only the ids */
+    function homeBlueprints() {
+        return (data.mining?.blueprints ?? [])
+            .map((entry) => (typeof entry === 'string' ? { kind: 'printed', id: entry, amount: 1 } : entry))
+            .filter((entry) => entry?.id);
+    }
+
+    /** Your home station's name, where its equipment, crystal and blueprint holds are */
+    function homePlace() {
+        const home = data.mining?.home;
+        return Object.values(data.stations).find((s) => s.x === home?.x && s.y === home?.y)?.name ?? 'Home station';
+    }
+
     /** The station a place in the stock list is at. null for your ship's cargo, which goes where you go */
     function stationOfPlace(place) {
         if (place === 'Ship cargo') return null;
-        if (place === 'Home equipment hold') {
-            const home = data.mining?.home;
-            return Object.values(data.stations).find((s) => s.x === home?.x && s.y === home?.y)?.name ?? place;
-        }
         return place.replace(/ market, (ready to collect|listed for sale)$/, '');
     }
 
