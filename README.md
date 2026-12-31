@@ -11,16 +11,21 @@ production and what your asteroids hold, and helps plan mining, hauling and craf
   nearest or farthest. ◎ marks a deposit inside a hotspot for its own material (within an estimated 5 tiles). Alloy deposits are listed too, with their quality, without needing the alloy laser.
 - **Map:** an overview of what you have seen, which zooms out further than the game.
 - **Stations:** services and storage.
-- **Drones:** how far out drones can haul nonstop.
-- **Craft:** materials, parts and total build time for an item you search for, and where to mine what you are short of,
-  counting your lasers, drones, hold and slingshots. Where your hold fills first, it shows how long all of it takes:
+- **Drones:** how far out drones can haul nonstop, and what Methane or Liquid Hydrogen would cost an hour at each station's
+  market you have opened.
+- **Prices from:** each station has its own market. Choose the best of all markets (the default), where you are, or
+  one station. The tracker reads the markets you open and the game's own market search, which also gives how much each
+  order is for. Hover a price for its station, distance and age.
+- **Craft:** materials, parts, refining and total build time for an item you search for, and where to mine what you are short of,
+  counting your lasers, drones and hold. Trips are reckoned flying straight, with what a slingshot would save shown
+  beside them (Settings can plan by slingshot instead); hover one for its departure and arrival slingshots. Where your hold fills first, it shows how long all of it takes:
   by unloading and coming back, or by finishing somewhere that does not stop, whichever is quicker.
   For a ship whose blueprint you do not have, it adds the design packages and fee for making one, with the steps.
 - **Laser warning:** when you set off for something your fitted laser cannot mine, with where your spare is. Not for
   asteroids last seen over 12 hours ago.
 - **Craft log:** the same for everything you have added, counting your stock once. ⚙ Settings chooses whether market goods ready to
   collect or listed for sale count as yours.
-- **Inventory:** everything it has seen that is yours, your home equipment hold included, where it is, and what it would sell for.
+- **Inventory:** everything it has seen that is yours, your home equipment and crystal holds included, where it is, and what it would sell for.
 - **Now:** what has stopped or is about to, what is ready to collect, idle machines and open daily tasks. For a
   task to post sell orders, how much yield to list and where, and the ore that takes.
 - **New project notices:** what it pays, how much is still open to you, how that compares with the market, and the
@@ -35,12 +40,15 @@ production and what your asteroids hold, and helps plan mining, hauling and craf
   Fabricating pages show it too, with the time it takes to make one.
   Anything nobody is bidding on is marked "no bids", and quantities at the best price show for items whose order
   book you have opened.
-- **Settings:** among other things, asking prices or buy orders for every credit figure, and which finished station jobs
-  pop up a notice.
+  XP and C/XP columns show what each Printer or Fabricator XP costs to make, cheapest first, optionally only recipes
+  your level allows.
+- **Settings:** among other things, asking prices or buy orders for every credit figure, which finished station jobs
+  pop up a notice, and whether level-ups, talent points and commission notices show.
 - **Map tooltips:** the flying time to the tile under your cursor, and by slingshot where that is quicker.
 - **Map:** a glow on where you are flying, hotspot names and an outline of how far one flight can go.
 - **Ships:** the ships you own, where they are and what is fitted. The Craft tab can plan building one.
-- **Skills:** Captain XP to your target level, measured from your own flights in the same type and tier of ship, and where to fly next to cross the most new space.
+- **Skills:** Printer and Fabricator level, XP to the next, and XP per minute of job time measured from the jobs you
+  collect. Captain XP to your target level, measured from your own flights in the same type and tier of ship, and where to fly next to cross the most new space.
 - While mining, it shows when mining will stop and why, and fill times on your cargo. While your drones are
   carrying, the game's mining box also shows what will stop you first. Daily tasks for
   the ore you are mining show how long they will take, and refine and ore-selling tasks show how much more you need. The mining box also estimates how much you have mined on
@@ -61,6 +69,13 @@ the script fill in the refine dialog when it opens, adds buttons there that type
 to 8 hours, and adds a button that fills in the print or fabricate quantity when you press it. **Lanes to use** splits
 what you can make across your lanes that have no job yet, instead of filling in all of it. It never queues or submits,
 but it does operate the game, so use it at your own risk.
+
+## Sending data elsewhere
+
+Nothing leaves your browser unless you set up **Shared asteroid map** under ⚙ Settings, with the address of a map server
+your group runs and your own key for it. Then, every 30 seconds, it sends the asteroids you have seen (the tile, its
+deposits, and when) and fetches the ones others have seen. It never sends your position, route, cargo, credits or
+anything else. The server is yours to run; this script does not come with one.
 
 ## Credits
 
