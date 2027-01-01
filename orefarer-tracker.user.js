@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Orefarer Tracker
 // @namespace    orefarer-tools
-// @version      1.26.1
+// @version      1.26.2
 // @description  Tracks your production jobs and asteroid deposits, and plans drone hauling. Sends nothing to the game. Optionally presses max in the refine dialog, and shares asteroid sightings (and the game's station and hotspot lists) on a shared map (both off by default).
 // @author       Celasha and Claude, thank you to Bromancing_Llama, creator of the Orefarer Tools wiki and calculators
 // @license      CC-BY-NC-SA-4.0
@@ -21,7 +21,7 @@
 (function () {
     'use strict';
 
-    const VERSION = '1.26.1'; // Shown under Settings. Keep the same as @version above
+    const VERSION = '1.26.2'; // Shown under Settings. Keep the same as @version above
     const DATA_KEY = 'orefarerTracker.data';
     const UI_KEY = 'orefarerTracker.ui';
     const SERVICES = { refiners: 'Refine', '3d_printers': 'Print', factories: 'Fabricate' };
@@ -3358,13 +3358,17 @@
             .filter((item) => item.id === id && item.kind === kind)
             .reduce((sum, item) => sum + item.amount, 0);
 
+    const signedCredits = (value) => `${value > 0 ? '+' : value < 0 ? '−' : ''}${credits(Math.abs(value))} C`;
+
     /**
-     * For each thing a project wants: whether to deliver it, and what you have to give. The rest is in the tooltip.
-     * @returns {{lines: string[], detail: string[]}}
+     * For each thing a project wants: how many, and the profit on delivering them, what it pays less what the goods
+     * (or their materials) are worth. The figures behind it go in the tooltip.
+     * @returns {{rows: object[], flight: ?string, detail: string[]}}
      */
     function projectNoticeText(project) {
         const two = (value) => value.toLocaleString(undefined, { maximumFractionDigits: 2 });
-        const found = [];
+        const rows = [];
+        const detail = [];
         for (const item of Object.keys(project.requirements ?? {}).slice(0, 4)) {
             const pays = projectRate(project, item);
             if (pays === null) continue;
@@ -3384,43 +3388,72 @@
             const gain = worth?.profit ?? null;
             const instead = gain === null ? null : pays - gain;
             const give = Math.min(open, heldGoods(item, kind));
-            const verdict = gain === null ? '?' : gain > 0 ? '✓' : '✗';
-            const compared =
+            const against =
                 instead === null
-                    ? 'nothing to compare with'
+                    ? 'no price to compare with'
                     : kind === 'printed'
                       ? `its materials are worth ${two(instead)} C`
                       : anyPrice(`${kind}:${item}`)?.side === 'buy'
                         ? `buy orders pay ${two(instead)} C`
-                        : `on sale for ${two(instead)} C`;
-            const have =
-                give > 0
-                    ? `You have ${amount(give)}${unit} to give: ${credits(give * pays)} C`
-                    : `You have none · ${amount(open)}${unit} wanted`;
+                        : `it is on sale for ${two(instead)} C`;
             const spot =
                 kind === 'refined' && open > 0 && data.mining && LASER_ORES.concat('water').includes(item)
                     ? bestSpot(item, open)
                     : null;
-            found.push({
+            rows.push({
+                verdict: gain === null ? '?' : gain > 0 ? '✓' : '✗',
+                name: words(item),
+                wanted: `${amount(open)}${unit}`,
                 gain,
-                lines: [`${verdict} ${words(item)}: project pays ${two(pays)} C ${each}, ${compared}`, `     ${have}`],
-                detail: [
-                    `${words(item)}: ${amount(open)}${unit} still wanted` +
-                        (incoming > 0 ? `, ${amount(incoming)}${unit} more on the way` : '') +
-                        `, ${credits(open * pays)} C in all.`,
-                    ...(spot?.whole
-                        ? [`Mining it: ${duration(spot.seconds)} at ${spot.way.deposit.x}, ${spot.way.deposit.y}.`]
-                        : []),
-                ],
+                total: gain === null ? null : gain * open,
+                have: give > 0 ? `have ${amount(give)}${unit}` : '',
             });
+            detail.push(
+                `${words(item)}: pays ${two(pays)} C ${each}, ${against}` +
+                    (gain === null ? '.' : `: ${signedCredits(gain)} ${each}.`) +
+                    ` ${amount(open)}${unit} still wanted` +
+                    (incoming > 0 ? `, ${amount(incoming)}${unit} more on the way` : '') +
+                    (give > 0 ? `; you have ${amount(give)}${unit}, ${credits(give * pays)} C's worth to the project` : '') +
+                    '.' +
+                    (spot?.whole ? ` Mining it: ${duration(spot.seconds)} at ${spot.way.deposit.x}, ${spot.way.deposit.y}.` : '')
+            );
         }
-        found.sort((a, b) => (b.gain > 0) - (a.gain > 0));
-        const lines = found.flatMap((entry) => entry.lines);
+        rows.sort((a, b) => (b.gain > 0) - (a.gain > 0));
         const from = shipNow();
-        if (lines.length && from && data.mining?.flightSeconds > 0) {
-            lines.push(`Flight there ${duration(travel(from, project).seconds)}`);
+        const flight =
+            rows.length && from && data.mining?.flightSeconds > 0 ? duration(travel(from, project).seconds) : null;
+        return { rows, flight, detail };
+    }
+
+    /** The notice's figures as a small table: what is wanted, and the profit in green or red, lined up */
+    function projectNoticeTable({ rows, flight }) {
+        const colour = (value) => (value > 0 ? '#6fdc8c' : value < 0 ? '#ff8a80' : '');
+        const cell = (text, style = '') => {
+            const node = element('span', { textContent: text });
+            node.style.cssText = style;
+            return node;
+        };
+        const money = (value) =>
+            cell(value === null ? '?' : signedCredits(value), `text-align:right;font-weight:600;color:${colour(value)}`);
+        const grid = [];
+        for (const row of rows) {
+            grid.push(
+                cell(`${row.verdict} ${row.name} ×${row.wanted}`),
+                money(row.total),
+                cell(row.have, 'opacity:.75')
+            );
         }
-        return { lines, detail: found.flatMap((entry) => entry.detail) };
+        const worthIt = rows.filter((row) => row.total > 0);
+        if (worthIt.length > 1) {
+            grid.push(
+                cell('Total', 'font-weight:600'),
+                money(worthIt.reduce((sum, row) => sum + row.total, 0)),
+                cell('')
+            );
+        }
+        const table = element('div', {}, grid);
+        table.style.cssText = 'display:grid;grid-template-columns:auto auto 1fr;column-gap:14px;row-gap:1px;';
+        return element('div', {}, [table, ...(flight ? [cell(`Flight there ${flight}`, 'display:block;margin-top:3px;opacity:.75')] : [])]);
     }
 
     function showProjectNotices() {
@@ -3428,23 +3461,37 @@
             const title = copy.querySelector(':scope > span')?.textContent ?? '';
             const [, x, y] = /\((-?\d+), (-?\d+)\)/.exec(copy.querySelector(':scope > strong')?.textContent ?? '') ?? [];
             const project = /new .*project/i.test(title) && x !== undefined ? projectAt(Number(x), Number(y)) : null;
-            const { lines, detail } = project ? projectNoticeText(project) : { lines: [], detail: [] };
-            note(
-                copy,
-                lines.join('\n'),
-                [
-                    'From the tracker.',
-                    '✓ pays more than the goods are worth: deliver. ✗ pays less: keep or sell them. ? no price to go by.',
-                    '',
-                    ...detail,
-                    '',
-                    'Prices are the ones you value things at (⚙ Settings), or the other if there is none. Before fees ' +
-                        'and fuel; others can deliver first.',
-                ].join('\n'),
+            const found = project ? projectNoticeText(project) : { rows: [], flight: null, detail: [] };
+            let node = copy.querySelector(':scope > [data-orefarer-note]');
+            if (!found.rows.length) {
+                node?.remove();
+                continue;
+            }
+            if (!node) {
+                node = copy.appendChild(element('div'));
+                node.setAttribute('data-orefarer-note', '');
                 // Spelled out, as the notice styles its own spans as headings
-                'white-space:pre-line;font-size:12px;font-weight:400;letter-spacing:0;line-height:1.45;' +
-                    'color:var(--color-text-muted);cursor:help'
-            );
+                node.style.cssText =
+                    'margin-top:6px;font-size:12px;font-weight:400;letter-spacing:0;line-height:1.45;' +
+                    'text-transform:none;color:var(--color-text-muted);cursor:help';
+            }
+            const tip = [
+                'From the tracker. The profit on delivering all that is still wanted: what the project pays, less what ' +
+                    'the goods (or their materials) are worth. ✓ green: deliver. ✗ red: keep or sell them. ? no price to go by.',
+                'Total: the ones worth delivering.',
+                '',
+                ...found.detail,
+                '',
+                'Prices are the ones you value things at (⚙ Settings), or the other if there is none. Before fees ' +
+                    'and fuel; others can deliver first.',
+            ].join('\n');
+            if (node.title !== tip) node.title = tip;
+            // Rebuilt only when what it says changes
+            const key = JSON.stringify([found.rows, found.flight]);
+            if (node.dataset.key !== key) {
+                node.dataset.key = key;
+                node.replaceChildren(projectNoticeTable(found));
+            }
         }
     }
 
@@ -7492,8 +7539,17 @@
                 where = `move the map ${moves.join(', ')}`;
             }
         }
-        const text = `(${target.x}, ${target.y}): ${where}`;
+        // When the asteroid there was last seen, by you or through the shared map
+        const asteroid = data.asteroids[`${target.x},${target.y}`];
+        const seen = asteroid?.seenAt ? lastSeen(asteroid.seenAt) : null;
+        const text =
+            `(${target.x}, ${target.y}): ${where}` + (seen ? ` · ${seen.stale ? '⚠ ' : ''}seen ${seen.text}` : '');
+        const title = seen
+            ? `Last seen ${seen.text}${asteroid.seenBy ? ` by ${asteroid.seenBy}, through the shared map` : ''}.` +
+              (seen.stale ? ` ⚠ ${STALE_NOTE}` : '')
+            : '';
         if (view.targetText.textContent !== text) view.targetText.textContent = text;
+        if (view.targetText.title !== title) view.targetText.title = title;
     }
 
     let press = null; // Where a press on the outlined tile began
