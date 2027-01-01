@@ -3,7 +3,7 @@
 A userscript for [Orefarer](https://play.orefarer.space/). It adds a movable panel that shows what you have in
 production and what your asteroids hold, and helps plan mining, hauling and crafting.
 
-- **Production:** jobs at each station and the time left.
+- **Production:** jobs at each station and the time left. Jobs at player stations update when you open their panel.
 - **Asteroids:** deposits you have seen, sortable, with a map outline for the one you click. ∞ marks those your drones
   can keep up with nonstop (≈∞ if they nearly can, with how long it lasts; dim if you do not own the laser for it).
   C/min is what one hold of a deposit earns for each minute of flying and mining, at the best buy order, less drone fuel, flying

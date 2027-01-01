@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Orefarer Tracker
 // @namespace    orefarer-tools
-// @version      1.26.2
+// @version      1.26.3
 // @description  Tracks your production jobs and asteroid deposits, and plans drone hauling. Sends nothing to the game. Optionally presses max in the refine dialog, and shares asteroid sightings (and the game's station and hotspot lists) on a shared map (both off by default).
 // @author       Celasha and Claude, thank you to Bromancing_Llama, creator of the Orefarer Tools wiki and calculators
 // @license      CC-BY-NC-SA-4.0
@@ -21,7 +21,7 @@
 (function () {
     'use strict';
 
-    const VERSION = '1.26.2'; // Shown under Settings. Keep the same as @version above
+    const VERSION = '1.26.3'; // Shown under Settings. Keep the same as @version above
     const DATA_KEY = 'orefarerTracker.data';
     const UI_KEY = 'orefarerTracker.ui';
     const SERVICES = { refiners: 'Refine', '3d_printers': 'Print', factories: 'Fabricate' };
@@ -520,6 +520,58 @@
         known.checkedAt = serverNow();
     }
 
+    // Player stations (the game's player bases) as the map lists them: id -> the name the game shows. Not saved
+    const baseNames = new Map();
+    const baseName = (site) => site.customName || (site.ownerName ? `${site.ownerName}’s Player Station` : null);
+
+    function readBaseList(sites) {
+        if (!Array.isArray(sites)) return;
+        for (const site of sites) {
+            const name = site?.id && baseName(site);
+            if (!name) continue;
+            baseNames.set(site.id, name);
+            if (data.stations[site.id]?.playerBase) data.stations[site.id].name = name; // Renamed since
+        }
+    }
+
+    /**
+     * A player station's panel, as the game fetches it on opening: your jobs there and your rented storage. Nothing
+     * live says when they change, so this is as of the last time the panel was opened. Times go as the game's own:
+     * from when it was fetched, or from a queued job's planned start
+     */
+    function readBase(answer) {
+        const base = answer?.base;
+        if (!base?.id || !Array.isArray(base.jobs) || !data.selfId) return false;
+        const at = Number.isFinite(answer.updatedAt) ? answer.updatedAt : serverNow();
+        const jobs = base.jobs.map((job) => {
+            let completesAt = job.completesAt ?? null;
+            if (job.paused || job.reservationBlocked || job.waitingForLane) completesAt = null;
+            else if (job.remaining > 0) completesAt = (job.scheduledStartAt ?? at) + job.remaining;
+            else if (job.remaining === 0) completesAt ??= at;
+            return {
+                ...job,
+                itemId: job.outputId ?? job.itemId,
+                // Part may have been collected already
+                outputAmount: job.remainingOutputAmount ?? job.outputAmount,
+                completesAt,
+            };
+        });
+        const station = {
+            id: base.id,
+            name: base.customName || baseNames.get(base.id) || `Player station at ${base.x}, ${base.y}`,
+            x: base.x,
+            y: base.y,
+            jobs,
+            jobCount: jobs.filter((job) => job.guestId === data.selfId).length,
+        };
+        if (Array.isArray(base.inventory)) station.inventory = base.inventory;
+        readStation(station, true);
+        const known = data.stations[base.id];
+        known.playerBase = true;
+        known.lanes = (base.lanes ?? []).map((lane) => lane.lane).filter(Boolean);
+        return true;
+    }
+
     const marketItem = (entry, quantity) => ({
         key: entry.id,
         id: untuned(entry.itemId ?? entry.materialId),
@@ -741,6 +793,8 @@
      */
     function publicPlaces() {
         const stations = Object.values(data.stations)
+            // Player stations are only known from your own visits to them, so they are not the public list
+            .filter((station) => !station.playerBase)
             .filter((station) => station.name && Number.isInteger(station.x) && Number.isInteger(station.y))
             .map(({ name, x, y, stationType, faction, specialty, phase }) => ({
                 name,
@@ -1624,7 +1678,7 @@
         const away = (station) => Math.hypot(entry.x - station.x, entry.y - station.y);
         const others = Object.entries(data.stations)
             .map(([id, station]) => ({ id, ...station }))
-            .filter((station) => station.x !== undefined && station.phase !== 'construction')
+            .filter((station) => station.x !== undefined && station.phase !== 'construction' && !station.playerBase)
             .sort((a, b) => away(a) - away(b));
         const named = (point) =>
             point && { ...point, ...others.find((station) => station.x === point.x && station.y === point.y) };
@@ -1785,6 +1839,7 @@
         for (const station of [...(body.playerStations?.stations ?? []), origin]) {
             if (station) readStation(station, false, message.type === 'snapshot', station.id === body.station?.id);
         }
+        readBaseList(body.playerBases?.sites);
         for (const location of Object.values(body.locations ?? {})) readLocation(location);
         if (message.locationPatch) readLocationPatch(message.locationPatch);
         readProjects(body.communalProjects, message.collectionPatch);
@@ -2043,6 +2098,17 @@
                     .then((response) => (response.ok ? response.clone().json() : null))
                     .then(readTravel)
                     .catch((error) => console.warn('[OrefarerTracker] Could not read your new route:', error));
+            }
+            // Told apart by what comes back, as the request body is never read
+            if (/\/api\/player-stations(\?|$)/.test(url)) {
+                answer
+                    .then((response) => (response.ok ? response.clone().json() : null))
+                    .then((body) => {
+                        if (!readBase(body)) return;
+                        save(DATA_KEY, data);
+                        renderIfChanged();
+                    })
+                    .catch((error) => console.warn('[OrefarerTracker] Could not read a player station:', error));
             }
             return answer;
         };
@@ -4428,7 +4494,10 @@
             const name = element('span', {
                 className: 'explained',
                 textContent: station.name,
-                title: `${station.faction ?? 'Unknown faction'}. Click to show your storage here.`,
+                title: station.playerBase
+                    ? "A player's station. Your jobs and storage here update when you open its panel in the game. " +
+                      'Click to show your storage here.'
+                    : `${station.faction ?? 'Unknown faction'}. Click to show your storage here.`,
             });
             name.addEventListener('click', () => {
                 if (!openStations.delete(station.id)) openStations.add(station.id);
@@ -4441,7 +4510,11 @@
                 if (ready) node.textContent += `, ${ready} ready`;
                 node.className = ready ? 'ready' : '';
             });
-            const services = [station.services.join(', ') || 'None'];
+            const services = [station.services.join(', ') || (station.playerBase ? '' : 'None')];
+            if (station.playerBase) {
+                const lanes = (station.lanes ?? []).map((lane) => `${words(lane).toLowerCase()} refining`).join(', ');
+                services.push(`Player station${lanes ? `: ${lanes}` : ''}`);
+            }
             if (station.specialty) services.push(` (${station.specialty})`);
             if (station.phase && station.phase !== 'active') services.push(` · ${words(station.phase)}`);
             const main = row([
