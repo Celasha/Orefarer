@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Orefarer Tracker
 // @namespace    orefarer-tools
-// @version      1.26.5
+// @version      1.26.6
 // @description  Tracks your production jobs and asteroid deposits, and plans drone hauling. Sends nothing to the game. Optionally presses max in the refine dialog, and shares asteroid sightings (and the game's station and hotspot lists) on a shared map (both off by default).
 // @author       Celasha and Claude, thank you to Bromancing_Llama, creator of the Orefarer Tools wiki and calculators
 // @license      CC-BY-NC-SA-4.0
@@ -21,7 +21,7 @@
 (function () {
     'use strict';
 
-    const VERSION = '1.26.5'; // Shown under Settings. Keep the same as @version above
+    const VERSION = '1.26.6'; // Shown under Settings. Keep the same as @version above
     const DATA_KEY = 'orefarerTracker.data';
     const UI_KEY = 'orefarerTracker.ui';
     const SERVICES = { refiners: 'Refine', '3d_printers': 'Print', factories: 'Fabricate' };
@@ -5845,7 +5845,13 @@
                 card.note ? mark(` ${card.note.toLowerCase()}`, card.why, 'muted') : '',
             ])
         );
-        for (const card of cards) card.seen = card.deposit.seenAt ? seenCell(card.deposit.seenAt) : undefined;
+        for (const card of cards) {
+            const { seenAt, x, y } = card.deposit;
+            // Others' names come only from the shared map, with a member key. A sighting without one is your own
+            const by = data.asteroids[`${x},${y}`]?.seenBy;
+            const who = by ? mark(by, `Seen by ${by}, from the shared map.`) : mark('you', 'Seen by you: your own tracker saw it.');
+            card.seen = seenAt ? element('span', {}, [seenCell(seenAt), ' · ', who]) : undefined;
+        }
         // A row no spot has anything for is left out
         const body = CARD_ROWS.filter(([key]) => cards.some((card) => card[key] !== undefined)).map(([key, label, tip]) =>
             element(
