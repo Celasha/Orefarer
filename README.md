@@ -28,6 +28,8 @@ production and what your asteroids hold, and helps plan mining, hauling and craf
 - **Laser warning:** when you set off for something your fitted laser cannot mine, with where your spare is. Not for
   asteroids last seen over 12 hours ago.
 - **Craft log:** the same for everything you have added, counting your stock once, modules fitted to your ships included.
+  Each entry is how many to have: ones you hold or are making count toward it and show as done, so to make more of
+  something you own, enter the total you want.
   ⚙ Settings chooses whether market goods ready to collect or listed for sale count as yours.
 - **Inventory:** everything it has seen that is yours, your home equipment, crystal and blueprint holds included, where it is, and what it would sell for.
 - **Now:** what has stopped or is about to, what is ready to collect, open daily tasks, and idle machines if you turn them on in Settings. For a

@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Orefarer Tracker
 // @namespace    orefarer-tools
-// @version      1.25.5
+// @version      1.25.6
 // @description  Tracks your production jobs and asteroid deposits, and plans drone hauling. Sends nothing to the game. Optionally presses max in the refine dialog, and shares asteroid sightings with a map server you run (both off by default).
 // @author       Celasha and Claude, thank you to Bromancing_Llama, creator of the Orefarer Tools wiki and calculators
 // @license      CC-BY-NC-SA-4.0
@@ -21,7 +21,7 @@
 (function () {
     'use strict';
 
-    const VERSION = '1.25.5'; // Shown under Settings. Keep the same as @version above
+    const VERSION = '1.25.6'; // Shown under Settings. Keep the same as @version above
     const DATA_KEY = 'orefarerTracker.data';
     const UI_KEY = 'orefarerTracker.ui';
     const SERVICES = { refiners: 'Refine', '3d_printers': 'Print', factories: 'Fabricate' };
@@ -4523,7 +4523,11 @@
         const held = fromScratch ? { printed: {}, refined: {}, ore: {} } : owned.held;
         const made = fromScratch ? { printed: {}, refined: {}, jobs: {} } : producing();
         const asked = {};
-        for (const { id, qty } of list) asked[id] = (asked[id] ?? 0) + qty;
+        const targets = {}; // Of those, Craft log entries: how many to have, counting what you hold and are making
+        for (const { id, qty, target } of list) {
+            asked[id] = (asked[id] ?? 0) + qty;
+            if (target) targets[id] = (targets[id] ?? 0) + qty;
+        }
         // Order parts so each is handled after everything that uses it
         const order = [];
         const visited = new Set();
@@ -4552,20 +4556,25 @@
         const jobs = [];
         for (const id of order) {
             const [kind, seconds, inputs] = RECIPES[id];
-            const direct = asked[id] ?? 0; // Asked for, so always built
+            const direct = asked[id] ?? 0;
             const asPart = Math.ceil(total(wanted[id]) - 1e-9);
             const needed = direct + asPart;
             if (!needed) continue;
             const have = held.printed[id] ?? 0;
             const coming = made.printed[id] ?? 0;
-            const used = Math.min(asPart, Math.floor(have + coming));
+            // What you hold or are making covers Craft log entries first, then parts. Anything else asked for, such
+            // as one item looked at on the Craft tab, is always built
+            const own = Math.floor(have + coming);
+            const forTargets = Math.min(targets[id] ?? 0, own);
+            const forParts = Math.min(asPart, own - forTargets);
+            const used = forTargets + forParts;
             const make = needed - used;
             const fromJobs = Math.max(0, used - Math.floor(have)); // Parts this build is waiting on
             jobs.push({ id, kind, needed, have, coming, fromJobs, make, seconds: seconds * make });
             // What is being made is for: the items asked for, and the share of the parts not already on hand
             const making = {};
-            if (direct) making[id] = direct;
-            if (asPart) addShares({ making }, 'making', wanted[id], (asPart - used) / total(wanted[id]));
+            if (direct - forTargets) making[id] = direct - forTargets;
+            if (asPart) addShares({ making }, 'making', wanted[id], (asPart - forParts) / total(wanted[id]));
             for (const [input, amount] of Object.entries(inputs)) {
                 addShares(RECIPES[input] ? wanted : materials, input, making, amount);
             }
@@ -5705,7 +5714,10 @@
         return input;
     };
 
-    const craftLog = () => (ui.craftList ?? []).filter((entry) => RECIPES[entry.id]);
+    // Each entry is how many to have: what you hold and are making counts toward it
+    const craftLog = () =>
+        (ui.craftList ?? []).filter((entry) => RECIPES[entry.id]).map(({ id, qty }) => ({ id, qty, target: true }));
+    const saved = (list) => list.map(({ id, qty }) => ({ id, qty }));
 
     /** One item, to look at before deciding to build it */
     function craftContent() {
@@ -5718,10 +5730,12 @@
         const add = element('button', {
             type: 'button',
             textContent: 'Add to craft log',
-            title: 'The Craft log tab adds up everything you want to build',
+            title:
+                'The Craft log tab adds up everything you want to build. There, the number is how many to have: ' +
+                'ones you hold or are making count toward it.',
         });
         add.addEventListener('click', () => {
-            const rest = craftLog().filter((entry) => entry.id !== item);
+            const rest = saved(craftLog().filter((entry) => entry.id !== item));
             setUi({ craftList: [...rest, { id: item, qty: logged + ui.craftQty }] });
         });
         return [
@@ -5739,10 +5753,13 @@
         }
         const entries = list.map((entry, index) => {
             const quantity = quantityInput(entry.qty, (qty) =>
-                setUi({ craftList: list.map((other, at) => (at === index ? { ...other, qty } : other)) })
+                setUi({ craftList: saved(list.map((other, at) => (at === index ? { ...other, qty } : other))) })
             );
+            quantity.title =
+                'How many to have. Ones you hold, have fitted or are making count toward it, so to make more of ' +
+                'something you own, enter the total you want.';
             const remove = element('button', { type: 'button', textContent: '✕', title: 'Take off the craft log' });
-            remove.addEventListener('click', () => setUi({ craftList: list.filter((_, at) => at !== index) }));
+            remove.addEventListener('click', () => setUi({ craftList: saved(list.filter((_, at) => at !== index)) }));
             const name = element('span', { className: 'title', textContent: words(entry.id) });
             return element('div', { className: 'build' }, [name, '× ', quantity, remove]);
         });
