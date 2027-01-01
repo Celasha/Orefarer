@@ -20,6 +20,9 @@ production and what your asteroids hold, and helps plan mining, hauling and craf
   counting your lasers, drones and hold. Trips are reckoned flying straight, with what a slingshot would save shown
   beside them (Settings can plan by slingshot instead); hover one for its departure and arrival slingshots. Where your hold fills first, it shows how long all of it takes:
   by unloading and coming back, or by finishing somewhere that does not stop, whichever is quicker.
+  Click a material to compare spots side by side, always including the one nearest a station and the richest one: time until
+  it is all refined and at your home station (refining near the spot and carrying the metal home, or carrying the ore home,
+  whichever is quicker, by your hold size), holds to unload, and slingshot coins.
   Ore you hold counts as what it refines into, shown apart under Have, with a line for refining it and the time that takes.
   For a ship whose blueprint you do not have, it adds the design packages and fee for making one, with the steps.
 - **Laser warning:** when you set off for something your fitted laser cannot mine, with where your spare is. Not for

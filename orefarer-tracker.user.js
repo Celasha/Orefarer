@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Orefarer Tracker
 // @namespace    orefarer-tools
-// @version      1.25.4
+// @version      1.25.5
 // @description  Tracks your production jobs and asteroid deposits, and plans drone hauling. Sends nothing to the game. Optionally presses max in the refine dialog, and shares asteroid sightings with a map server you run (both off by default).
 // @author       Celasha and Claude, thank you to Bromancing_Llama, creator of the Orefarer Tools wiki and calculators
 // @license      CC-BY-NC-SA-4.0
@@ -21,7 +21,7 @@
 (function () {
     'use strict';
 
-    const VERSION = '1.25.4'; // Shown under Settings. Keep the same as @version above
+    const VERSION = '1.25.5'; // Shown under Settings. Keep the same as @version above
     const DATA_KEY = 'orefarerTracker.data';
     const UI_KEY = 'orefarerTracker.ui';
     const SERVICES = { refiners: 'Refine', '3d_printers': 'Print', factories: 'Fabricate' };
@@ -4976,6 +4976,10 @@
         const digging = missing / rest.deposit.quality / rest.setup.rate;
         return {
             seconds: first.fly + first.stop.seconds + onward + digging,
+            end: rest.deposit,
+            ore: first.ore * (first.stop.seconds / first.mine) + missing / rest.deposit.quality,
+            holds: 2,
+            slung,
             saving: could.reduce((sum, leg) => sum + slingSaving(leg), 0),
             slings: could,
             title:
@@ -4988,18 +4992,20 @@
     }
 
     /**
-     * Seconds to get everything from one spot by unloading each time your hold fills and coming back for more.
-     * null unless the hold is what stops you, and the asteroid and the drop-off can take the whole amount.
+     * Seconds to get everything from one spot by unloading each time mining stops and coming back for more.
+     * null unless a full hold, or drones out of fuel (and then a full hold), is what stops you, and the asteroid and
+     * the drop-off can take the whole amount. Drone fuel is as last seen, though you refuel on each visit
      */
-    function finishByHauling(way) {
+    function finishByHauling(way, to = null) {
         const drones = data.mining ? fleetStats() : [];
         const { deposit, setup, mine, stop, fly, runs } = way;
-        if (!(runs > 1) || stop.reason !== 'your hold fills') return null;
-        const [station] = dropOffChoices(deposit).sort((a, b) => a.distance - b.distance);
+        const refilled = (reason) => reason === 'your hold fills' || reason === 'drone fuel runs out';
+        if (!(runs > 1) || !refilled(stop.reason)) return null;
+        const station = to ?? dropOffChoices(deposit).sort((a, b) => a.distance - b.distance)[0];
         if (!station) return null;
         // A later load starts with an empty hold, whatever you have aboard for the first
         const fill = miningLimit(deposit, drones, setup, true);
-        if (fill.reason !== 'your hold fills' || !(fill.seconds > 0)) return null; // No hold to fill and come back with
+        if (!refilled(fill.reason) || !(fill.seconds > 0)) return null; // No hold to fill and come back with
         const trips = Math.ceil((mine - stop.seconds) / fill.seconds);
         const legs = [travel(deposit, station), travel(station, deposit)];
         const away = trips * legs.reduce((sum, leg) => sum + leg.seconds, 0);
@@ -5014,10 +5020,14 @@
         const missing = Math.ceil(way.ore * deposit.quality * (1 - stop.seconds / mine));
         return {
             seconds: fly + mine + away,
+            end: deposit,
+            ore: way.ore,
+            holds: trips + 1,
+            slung,
             saving: trips * could.reduce((sum, leg) => sum + slingSaving(leg), 0),
             slings: Array.from({ length: trips }, () => could).flat(),
             title:
-                `Stay with ${deposit.x}, ${deposit.y}: each time your hold fills, unload at ${station.name} and come ` +
+                `Stay with ${deposit.x}, ${deposit.y}: each time mining stops, unload (and refuel) at ${station.name} and come ` +
                 `back. ${trips} more trip${trips > 1 ? 's' : ''}, ${duration(away)} of flying, for the other ` +
                 `${missing.toLocaleString()} m³. Mining does not start again by itself.` +
                 (slung ? ` Uses slingshots (${slung} silver coin${slung > 1 ? 's' : ''}).` : ''),
@@ -5036,6 +5046,7 @@
             if (way.runs === 1) {
                 line.card.all = line.card.total;
                 line.card.sling = slingAlternative(way, way.total);
+                Object.assign(line.card, wholeJob(way, null));
                 return;
             }
             const [via] = [rest && finishVia(way, rest), finishByHauling(way)]
@@ -5046,13 +5057,14 @@
                 ? slingAlternative(way, via.seconds, via)
                 : slingAlternative(way, way.fly + way.stop.seconds, null, 'here');
             if (!via) return;
+            Object.assign(line.card, wholeJob(way, via));
             line.card.all = mark(duration(via.seconds), via.title);
             line.time = element('span', {}, [line.time, mark(` (${duration(via.seconds)})`, `In brackets, the time to get all of it. ${via.title}`)]);
         });
         return lines;
     }
 
-    /** "Time for all" by slingshot, where flying there, or any trip after, could be quicker by one */
+    /** "All of it mined" by slingshot, where flying there, or any trip after, could be quicker by one */
     function slingAlternative(way, seconds, via = null, what = 'for all') {
         const trips = [...(way.fly > 0 && slingSaving(way.trip) > 0 ? [way.trip] : []), ...(via?.slings ?? [])];
         const saving = trips.reduce((sum, trip) => sum + slingSaving(trip), 0);
@@ -5066,6 +5078,110 @@
     }
 
     const SLING_BOOST = 5; // What one silver coin buys. Faster launches cost 3 and 6
+
+    /** What a silver coin is worth: its market price, or else the 5 Silver it is printed from. null if unpriced */
+    function coinWorth() {
+        const coin = priceOf('printed:silver_coin', ui.profitAt);
+        if (coin !== null) return { each: coin, from: `a Silver Coin at ${credits(coin)} C, the last ${sideName()} seen` };
+        const silver = priceOf('refined:silver', ui.profitAt);
+        const made = RECIPES.silver_coin?.[2]?.silver ?? 5;
+        return silver === null
+            ? null
+            : { each: silver * made, from: `the ${made} m³ Silver a coin is printed from, at ${credits(silver)} C per m³` };
+    }
+
+    /**
+     * The whole job from one spot, for weighing a far, rich spot against a near one: flying there, mining, every
+     * hold flown back, refining, and the metal at your home station, where the rest of the build is. Two ways:
+     * unload and refine at the station nearest the spot and carry the metal home, or carry every hold of ore home
+     * and refine it there. The quicker counts. Empty unless the spot can give all of it.
+     */
+    function wholeJob(way, via) {
+        const { deposit, setup } = way;
+        const mining = data.mining;
+        const speed = refineSpeed();
+        const refine = (ore) => Math.ceil(ore * orePerSecond(deposit.material.replace(/ /g, '_'))) / speed;
+        const hold = (mining?.slotCapacity ?? 0) * (mining?.slotVolume ?? 0); // m³, reckoned empty
+        const homeAt = mining?.home ? { ...mining.home, name: homePlace() } : null;
+        const isHome = (station) => Boolean(homeAt && station && station.x === homeAt.x && station.y === homeAt.y);
+        const out = way.fly > 0 && way.trip.planned ? 1 : 0; // A coin for the flight there
+        const plans = [];
+
+        // Refine near the spot, then as many trips with the metal as your hold needs
+        const end = via?.end ?? deposit;
+        const [station] = dropOffChoices(end).sort((a, b) => a.distance - b.distance);
+        if (station) {
+            const drop = travel(end, station);
+            const got = via ? via.seconds : way.total;
+            const ore = via ? via.ore : way.ore;
+            const metal = way.ore * deposit.quality; // What you were short of
+            const trips = !homeAt || isHome(station) ? 0 : hold > 0 ? Math.ceil(metal / hold) : 1;
+            const there = trips ? travel(station, homeAt) : null;
+            const back = trips > 1 ? travel(homeAt, station) : null;
+            const carry = trips ? trips * there.seconds + (back ? (trips - 1) * back.seconds : 0) : 0;
+            plans.push({
+                seconds: got + drop.seconds + refine(ore) + carry,
+                holds: (via ? via.holds : setup.share >= 1 ? 0 : 1) + trips,
+                coins:
+                    out + (via?.slung ?? 0) + Number(drop.planned) +
+                    (trips ? trips * Number(there.planned) + (trips - 1) * Number(back?.planned ?? false) : 0),
+                text:
+                    `Refine at ${station.name}: ${duration(got)} to get the ore, ${duration(drop.seconds)} to ${station.name}, ` +
+                    `${duration(refine(ore))} refining ${amount(ore)} m³` +
+                    (trips
+                        ? `, then ${trips} trip${trips > 1 ? 's' : ''} (${duration(carry)}) taking ${amount(metal)} m³ of ` +
+                          `metal to ${homeAt.name}` + (hold > 0 ? '' : ', hold size not seen')
+                        : '') +
+                    '.',
+            });
+        }
+
+        // Bring the ore home and refine it there. Your ship carries it all: drones would take theirs elsewhere
+        if (homeAt && !(station && isHome(station)) && (!via || via.end === deposit)) {
+            const solo = { ...way, setup: { ...setup, share: 0, station: homeAt } };
+            solo.stop = miningLimit(deposit, [], solo.setup, way.fly > 0);
+            solo.runs = solo.stop.seconds >= way.mine ? 1 : Math.ceil(way.mine / Math.max(solo.stop.seconds, 1));
+            const haul = solo.runs > 1 ? finishByHauling(solo, homeAt) : null;
+            if (solo.runs === 1 || haul) {
+                const last = travel(deposit, homeAt);
+                const got = haul ? haul.seconds : way.total;
+                plans.push({
+                    seconds: got + last.seconds + refine(way.ore),
+                    holds: haul ? haul.holds : 1,
+                    coins: out + (haul?.slung ?? 0) + Number(last.planned),
+                    text:
+                        `Refine at ${homeAt.name}: carry every hold of ore there yourself, ${duration(got + last.seconds)} ` +
+                        `to get it home, ${duration(refine(way.ore))} refining ${amount(way.ore)} m³.`,
+                });
+            }
+        }
+        if (!plans.length) return {};
+        plans.sort((a, b) => a.seconds - b.seconds);
+        const [best] = plans;
+        const worth = best.coins ? coinWorth() : null;
+        const title = [
+            'From where you are now until it is all refined and at your home station, the quicker way:',
+            ...plans.map((plan, index) => `${index ? 'Or' : '✓'} ${duration(plan.seconds)}. ${plan.text}`),
+            `Refining in one lane${speed !== 1 ? ', with your talent' : ''}. Lower quality means more ore to mine, carry ` +
+                'and refine. Slingshots count only if Settings plans with them.',
+        ].join('\n');
+        return {
+            whole: mark(duration(best.seconds), title),
+            holds: mark(
+                String(best.holds),
+                'Times you fly a full hold somewhere to unload, ore and metal, the last one included. ' +
+                    'Reckoned with an empty hold each time, and fewer where drones carry some.'
+            ),
+            coins: best.coins
+                ? mark(
+                      worth ? `${best.coins} · ~${credits(best.coins * worth.each)} C` : String(best.coins),
+                      worth
+                          ? `${best.coins} silver coin${best.coins > 1 ? 's' : ''}, valued at ${worth.from}.`
+                          : 'No price seen for a silver coin or Silver.'
+                  )
+                : '0',
+        };
+    }
 
     /**
      * The time to fly somewhere: straight there, or to a slingshot, across to another and on from it, when that is
@@ -5195,6 +5311,28 @@
 
     const withAll = (lines) => addTimeForAll(lines, lines.map((line) => line.way));
 
+    /**
+     * Adds, for the opened comparison only, the spot nearest a station and the richest one, where they are not shown
+     * already: whether to go far for quality, or stay close and fly back and forth.
+     */
+    function withChoices(lines, ways, drones) {
+        const spot = (way) => `${way.deposit.x},${way.deposit.y}`;
+        const shown = new Set(lines.filter((line) => line.way).map((line) => spot(line.way)));
+        const toStation = (way) => Math.min(Infinity, ...dropOffChoices(way.deposit).map((station) => station.distance));
+        const [near] = [...ways].sort((a, b) => toStation(a) - toStation(b) || b.deposit.quality - a.deposit.quality);
+        const [rich] = [...ways].sort((a, b) => b.deposit.quality - a.deposit.quality || a.total - b.total);
+        const extra = [
+            [near, 'Near a station: ', 'The spot closest to a station, for unloading and coming back.'],
+            [rich, 'Best quality: ', 'The highest quality seen: less ore to mine, carry and refine.'],
+        ];
+        for (const [way, note, why] of extra) {
+            if (!way || shown.has(spot(way))) continue;
+            shown.add(spot(way));
+            lines.push({ ...supplyLine(way, drones, note, why), cardOnly: true });
+        }
+        return withAll(lines);
+    }
+
     // The game's refining times: alloys by the m³ made, Liquid Hydrogen by the m³ of Water put in, ore by the m³ of ore
     const REFINE_TIME = { steel: [30, 'm³ made'], titanium_steel: [30, 'm³ made'], fuel: [10, 'm³ of Water put in'] };
     const refineSpeed = () => data.mining?.multipliers?.refiningSpeed ?? 1;
@@ -5323,12 +5461,12 @@
             const others = here ? ways.filter((way) => way.deposit.asteroidId !== mined.asteroidId) : [];
             const [steadier] = [...others].sort((a, b) => a.runs - b.runs || a.total - b.total);
             const [soonest] = [...others].sort((a, b) => a.total - b.total);
-            if (steadier && steadier.runs < here.runs) return withAll([line, supplyLine(steadier, drones, 'Instead: ', fewer)]);
+            if (steadier && steadier.runs < here.runs) return withChoices([line, supplyLine(steadier, drones, 'Instead: ', fewer)], ways, drones);
             if (soonest && soonest.total < (here.total * 2) / 3) {
                 const why = soonest.runs > 1 ? part : 'A spot that would be done sooner.';
-                return withAll([line, supplyLine(soonest, drones, 'Sooner: ', why)]);
+                return withChoices([line, supplyLine(soonest, drones, 'Sooner: ', why)], ways, drones);
             }
-            return withAll([line]);
+            return withChoices([line], ways, drones);
         }
         if (ways.length) {
             // The fewest restarts first, then the soonest done. A much sooner one that needs more is offered too
@@ -5338,7 +5476,7 @@
             if (soonest.runs > pick.runs && soonest.total < (pick.total * 2) / 3) {
                 lines.push(supplyLine(soonest, drones, 'Faster for part: ', part));
             }
-            return withAll(lines);
+            return withChoices(lines, ways, drones);
         }
         const nearest = [...found].sort((a, b) => (a.distance ?? 0) - (b.distance ?? 0) || b.quality - a.quality)[0];
         const best = [...found].sort((a, b) => b.quality - a.quality)[0];
@@ -5377,9 +5515,12 @@
     const CARD_ROWS = [
         ['get', 'You get'],
         ['mined', 'Mined so far'],
-        ['total', 'Time here'],
-        ['all', 'Time for all'],
-        ['sling', 'By slingshot'],
+        ['total', 'Out and mining', 'Flying there from where you are now, then mining until you have enough or mining stops. One way: the flight back is in All done.'],
+        ['all', 'All of it mined', 'Until all the ore is mined, with any trips to unload and come back when mining stops. You are still out at the spot: the flight back is in All done.'],
+        ['whole', 'All done', 'Until it is all refined and at your home station: the flight back, refining, and carrying it home included.'],
+        ['holds', 'Holds to unload'],
+        ['coins', 'Slingshot coins'],
+        ['sling', 'By slingshot', 'All of it mined, if you took the slingshots that would help. Each costs a silver coin.'],
         ['fly', 'Flying'],
         ['mine', 'Mining'],
         ['quality', 'Quality'],
@@ -5418,23 +5559,38 @@
         );
         for (const card of cards) card.seen = card.deposit.seenAt ? seenCell(card.deposit.seenAt) : undefined;
         // A row no spot has anything for is left out
-        const body = CARD_ROWS.filter(([key]) => cards.some((card) => card[key] !== undefined)).map(([key, label]) =>
+        const body = CARD_ROWS.filter(([key]) => cards.some((card) => card[key] !== undefined)).map(([key, label, tip]) =>
             element(
                 'tr',
-                { className: key === 'get' || key === 'all' ? 'lead' : '' },
-                [label, ...cards.map((card) => card[key] ?? '—')].map((value) => element('td', {}, [value]))
+                { className: key === 'get' || key === 'whole' ? 'lead' : '' },
+                [tip ? mark(label, tip) : label, ...cards.map((card) => card[key] ?? '—')].map((value) =>
+                    element('td', {}, [value])
+                )
             )
         );
         const grid = element('table', {}, [element('tr', {}, [element('th'), ...head]), ...body]);
 
-        // Each thing to do once, saying which spot it is for when it is not for all of them
-        const notes = [...new Set(cards.flatMap((card) => card.notes))].map((note) => {
-            const wanting = cards.filter((card) => card.notes.includes(note));
-            const only = wanting.map((card) => `${card.deposit.x}, ${card.deposit.y}`).join(' and ');
-            return element('li', { textContent: wanting.length < cards.length ? `${note} (${only} only)` : note });
-        });
-        const todo = notes.length
-            ? [element('div', { className: 'title', textContent: 'Before you go' }), element('ul', {}, notes)]
+        // Each thing to do once: what every spot needs, then each spot's own under its name, as they are choices
+        const shared = [...new Set(cards.flatMap((card) => card.notes))].filter((note) =>
+            cards.every((card) => card.notes.includes(note))
+        );
+        const groups = [
+            ...(shared.length ? [[cards.length > 1 ? 'Whichever you choose' : '', shared]] : []),
+            ...cards
+                .map((card) => [
+                    `If you go to ${card.deposit.x}, ${card.deposit.y}`,
+                    card.notes.filter((note) => !shared.includes(note)),
+                ])
+                .filter(([, notes]) => notes.length),
+        ];
+        const todo = groups.length
+            ? [
+                  element('div', { className: 'title', textContent: 'Before you go' }),
+                  ...groups.flatMap(([heading, notes]) => [
+                      ...(heading && cards.length > 1 ? [element('div', { className: 'muted', textContent: heading })] : []),
+                      element('ul', {}, notes.map((note) => element('li', { textContent: note }))),
+                  ]),
+              ]
             : [];
         return element('div', { className: 'card' }, [grid, ...todo]);
     }
@@ -5444,8 +5600,9 @@
         const lines = sources(entry);
         const cards = lines.map((line) => line.card).filter(Boolean);
         const open = cards.length > 0 && openSources.has(entry.id);
-        // Opened, the box below covers every spot, so only the first line stays, and refining what you hold
-        const rows = (open ? lines.filter((line, index) => !index || line.keep) : lines).map((line, index) =>
+        // Opened, the box below covers every spot, so only the first line stays, and refining what you hold.
+        // Spots added only for comparing are never a line of their own
+        const rows = (open ? lines.filter((line, index) => !index || line.keep) : lines.filter((line) => !line.cardOnly)).map((line, index) =>
             row([
                 ...(index ? ['', '', '', ''] : cells),
                 element('span', {}, line.where),
