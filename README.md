@@ -20,22 +20,27 @@ production and what your asteroids hold, and helps plan mining, hauling and craf
   counting your lasers, drones and hold. Trips are reckoned flying straight, with what a slingshot would save shown
   beside them (Settings can plan by slingshot instead); hover one for its departure and arrival slingshots. Where your hold fills first, it shows how long all of it takes:
   by unloading and coming back, or by finishing somewhere that does not stop, whichever is quicker.
+  Ore you hold counts as what it refines into, shown apart under Have, with a line for refining it and the time that takes.
   For a ship whose blueprint you do not have, it adds the design packages and fee for making one, with the steps.
 - **Laser warning:** when you set off for something your fitted laser cannot mine, with where your spare is. Not for
   asteroids last seen over 12 hours ago.
 - **Craft log:** the same for everything you have added, counting your stock once. ⚙ Settings chooses whether market goods ready to
   collect or listed for sale count as yours.
 - **Inventory:** everything it has seen that is yours, your home equipment, crystal and blueprint holds included, where it is, and what it would sell for.
-- **Now:** what has stopped or is about to, what is ready to collect, idle machines and open daily tasks. For a
+- **Now:** what has stopped or is about to, what is ready to collect, open daily tasks, and idle machines if you turn them on in Settings. For a
   task to post sell orders, how much yield to list and where, and the ore that takes.
 - **New project notices:** what it pays, how much is still open to you, how that compares with the market, and the
   flight there.
 - **Recipe cards:** for something made of parts, the total of each refined material it takes from scratch.
-- **Projects:** under each payment on a project's needed tiles, what delivering one gains over selling its materials,
-  and per hour of making it.
+- **Projects:** under each payment on a project's needed tiles, manufacturing commissions included, what delivering
+  one gains over selling its materials, and per hour of making it. Hovering a requirement adds the same profit to the
+  card.
+- **Contracts:** beside each station contract's refresh time, the profit on delivering all it asks for, and per hour of
+  making them. A reward of goods is valued at the market price.
 - **Buy orders:** under each one for ore or refined material, the credits per minute of flying out and mining it at
   the best spot seen. ⚠ marks a spot not seen for over 12 hours.
 - **Market:** the game's product list shows how many of each you have at the station you are at and in your cargo.
+  The heading of the item you pick shows what the materials to make one cost, if it is made from a recipe.
 - **Profit:** what is worth making and selling, and whether to refine ore. Recipe tiles in a station's Printing and
   Fabricating pages show it too, with the time it takes to make one.
   Anything nobody is bidding on is marked "no bids", and quantities at the best price show for items whose order

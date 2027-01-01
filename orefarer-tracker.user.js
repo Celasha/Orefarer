@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Orefarer Tracker
 // @namespace    orefarer-tools
-// @version      1.25.1
+// @version      1.25.2
 // @description  Tracks your production jobs and asteroid deposits, and plans drone hauling. Sends nothing to the game. Optionally presses max in the refine dialog, and shares asteroid sightings with a map server you run (both off by default).
 // @author       Celasha and Claude, thank you to Bromancing_Llama, creator of the Orefarer Tools wiki and calculators
 // @license      CC-BY-NC-SA-4.0
@@ -21,7 +21,7 @@
 (function () {
     'use strict';
 
-    const VERSION = '1.25.1'; // Shown under Settings. Keep the same as @version above
+    const VERSION = '1.25.2'; // Shown under Settings. Keep the same as @version above
     const DATA_KEY = 'orefarerTracker.data';
     const UI_KEY = 'orefarerTracker.ui';
     const SERVICES = { refiners: 'Refine', '3d_printers': 'Print', factories: 'Fabricate' };
@@ -362,6 +362,7 @@
         showAlloys: true, // Alloy deposits on the Asteroids tab
         profitAt: 'sell', // Which price profit is worked out at: asking prices, or the best buy orders
         market: 'all', // Whose prices: 'all' (the best of every market seen), 'here', or a station's 'x,y'
+        nowIdle: false, // List idle facilities on the Now tab, under Could be doing
         planSlingshots: false, // Plan trips by slingshot where one is clearly quicker. Off: fly straight, slingshots shown beside
         mapShare: false, // Share asteroid sightings with a map server. Off unless you set one up
         mapServer: '', // Its address, https://...
@@ -2816,6 +2817,18 @@
         if (box.textContent !== text) box.textContent = text;
     }
 
+    /** What a project open on the page pays for each of an item it still needs, or null */
+    function projectPays(id) {
+        for (const tile of document.querySelectorAll('.project-material.project-material-needed')) {
+            const [name] = projectTileItem(tile.querySelector('.cargo-slot'));
+            if (name?.toLowerCase() !== words(id).toLowerCase()) continue;
+            const shown = tile.querySelector('.project-reward .currency > span:not(.currency-icon)')?.textContent;
+            // Always shown to two places
+            if (shown) return Number(shown.replace(/\D/g, '')) / 100;
+        }
+        return null;
+    }
+
     /** Profit on the card that opens over a recipe tile, after the station's fee shown there */
     function showHoverProfit() {
         for (const card of document.querySelectorAll('.station-recipe-hover')) {
@@ -2848,7 +2861,16 @@
             if (worth.missing.length) lines.push(`No price for ${worth.missing.join(', ')}`);
             else lines.push(`Materials worth ${credits(worth.cost)} C`);
             if (profit !== null) lines.push(`Profit after fee: ${signed(profit)} C`);
-            const colour = profit === null ? '#8b95a5' : profit < 0 ? '#e58b8b' : '#86d993';
+            // Over a project's requirement, what the project pays stands in for the market
+            const pays = projectPays(id);
+            const forProject = pays !== null && worth.cost !== null ? pays - worth.cost : null;
+            if (pays !== null) {
+                const each = pays.toLocaleString(undefined, { maximumFractionDigits: 2 });
+                lines.push(`The project pays ${each} C each`);
+                if (forProject !== null) lines.push(`Profit for the project: ${signed(forProject)} C each`);
+            }
+            const shownProfit = forProject ?? profit;
+            const colour = shownProfit === null ? '#8b95a5' : shownProfit < 0 ? '#e58b8b' : '#86d993';
             note(card, lines.join('\n'), '', 'display:block;white-space:pre-line;margin-top:4px');
             const added = card.querySelector(':scope > [data-orefarer-note]');
             if (added) added.style.color = colour;
@@ -2906,6 +2928,44 @@
         }
     }
 
+    // ---- What the materials for one cost, on the market's heading for the item picked
+
+    function showMarketCost() {
+        const heading = document.querySelector('.market-identity .market-product-title');
+        if (!heading) return;
+        const name = heading.querySelector('strong')?.textContent.trim().toLowerCase();
+        const id = name ? Object.keys(RECIPES).find((recipe) => words(recipe).toLowerCase() === name) : null;
+        if (!id || !data.prices) {
+            note(heading, '', '', '');
+            return;
+        }
+        const worth = valuation(id);
+        const side = ui.profitAt;
+        const lines = Object.entries(worth.materials).map(([material, needed]) => {
+            const price = priceOf(`refined:${material}`, side);
+            if (price !== null) {
+                const each = price.toLocaleString(undefined, { maximumFractionDigits: 2 });
+                return `${amount(needed)} ${words(material)} at ${each} = ${credits(price * needed)}`;
+            }
+            if (REFINED_FROM[material]) return `${amount(needed)} ${words(material)}, valued by what it is refined from`;
+            return `${amount(needed)} ${words(material)}: no price seen`;
+        });
+        const text =
+            worth.cost === null
+                ? `Materials: no ${sideName()} for ${worth.missing.join(', ')}`
+                : `Materials to make one: ${credits(worth.cost)} C`;
+        const title = [
+            `What the refined materials for one ${words(id)} would fetch at the ${sideName()}, parts included:`,
+            ...lines,
+            `Making it takes ${duration(worth.seconds)}, at your speeds.`,
+            data.pricesAt ? `Prices ${duration(serverNow() - data.pricesAt)} old.` : '',
+            "Leaves out the station's fee and the time spent mining and refining. Estimated by the tracker.",
+        ]
+            .filter(Boolean)
+            .join('\n');
+        note(heading, text, title, 'display:block;font-size:13px;font-weight:normal;opacity:.75;cursor:help;margin-top:2px');
+    }
+
     // ---- What a project pays against what its goods are worth, on the game's project tiles
 
     /** Adds profit per item, and per hour of making it, under the payment shown on each tile still needed */
@@ -2913,7 +2973,7 @@
         for (const tile of document.querySelectorAll('.project-material')) {
             const slot = tile.querySelector('.cargo-slot');
             const shown = tile.querySelector('.project-reward .currency > span:not(.currency-icon)')?.textContent;
-            const [, name, left] = /^(.+?): ([\d.,]+) /.exec(slot?.getAttribute('aria-label') ?? '') ?? [];
+            const [name, left] = projectTileItem(slot);
             const found =
                 name && shown && /project-material-needed/.test(tile.className)
                     ? projectProfit(slot.getAttribute('data-category'), name, shown, left)
@@ -2929,7 +2989,84 @@
         }
     }
 
-    function projectProfit(kind, name, shown, left) {
+    // ---- What a station contract gains, against what its goods are worth
+
+    /** Under each contract, the profit on delivering all it asks for, and per hour of making them */
+    function showContractProfit() {
+        const number = (text) => Number(String(text).replace(/,/g, ''));
+        for (const contract of document.querySelectorAll('.station-contract')) {
+            const footer = contract.querySelector('.contract-footer');
+            if (!footer) continue;
+            const slot = contract.querySelector('.contract-exchange > .cargo-slot');
+            const asked = /^(.+?) · Stored \/ Required ([\d.,]+) \/ ([\d.,]+)/.exec(slot?.getAttribute('aria-label') ?? '');
+            const offer = contract.querySelector('.contract-reward-action');
+            const label = offer?.getAttribute('aria-label') ?? '';
+            let found = null;
+            if (asked && data.prices) {
+                const [, name, , needed] = asked;
+                const count = number(needed);
+                let reward = null;
+                const extra = [];
+                const paid = /^Get ([\d.,]+) credits for /.exec(label);
+                const goods = /^Get ([\d.,]+) (m³ )?(.+?) for [\d.,]+ /.exec(label);
+                if (paid) {
+                    reward = number(paid[1]);
+                    extra.push(`The reward is ${credits(reward)} C for all ${amount(count)}.`);
+                } else if (goods) {
+                    const [, quantity, , item] = goods;
+                    const kind = offer.querySelector('[data-category]')?.getAttribute('data-category') ?? '';
+                    const key = Object.keys(data.prices).find(
+                        (entry) =>
+                            entry.startsWith(`${kind}:`) &&
+                            words(entry.split(':')[1]).toLowerCase() === item.toLowerCase()
+                    );
+                    const price = key ? anyPrice(key) : null;
+                    const what = `${amount(number(quantity))}${goods[2] ? ' m³' : ''} ${item}`;
+                    if (price) {
+                        reward = number(quantity) * price.price;
+                        const side = price.side === 'buy' ? 'best buy order' : 'asking price';
+                        extra.push(`The reward is ${what}, worth ${credits(reward)} C at the ${side}.`);
+                    } else extra.push(`The reward is ${what}. No price seen for it, so there is no profit figure.`);
+                }
+                if (reward !== null && count > 0) {
+                    found = projectProfit(slot.getAttribute('data-category'), name, (reward / count).toFixed(2), needed, {
+                        who: 'contract',
+                        extra,
+                    });
+                    if (found && found.profit !== null) {
+                        const all = found.gain(found.profit * count);
+                        found.text = found.hour === null ? all : `${all} · ${found.gain(found.hour)}/h`;
+                    }
+                } else if (extra.length && count > 0) found = { text: '–', title: extra.join('\n'), profit: null };
+            }
+            note(footer, found?.text ?? '', found?.title ?? '', 'font-size:13px;cursor:help;margin-left:12px');
+            const added = footer.querySelector(':scope > [data-orefarer-note]');
+            if (!added) continue;
+            added.style.color = found.profit > 0 ? '#6fdc8c' : found.profit < 0 ? '#ff8a80' : '';
+            // Beside the refresh time, ahead of the game's button
+            const time = footer.querySelector('small');
+            if (time && time.nextSibling !== added) time.after(added);
+        }
+    }
+
+    /**
+     * The item on a project tile and how many are still needed, from the game's label: "Iron: 1,200 m³ remaining",
+     * or on a manufacturing commission "View commission details for Iron: 300 / 1,500 produced"
+     * @returns {Array} [name, still needed as text], or [] when the label is neither
+     */
+    function projectTileItem(slot) {
+        const label = slot?.getAttribute('aria-label') ?? '';
+        const commission = /^View commission details for (.+): ([\d.,]+) \/ ([\d.,]+) produced$/.exec(label);
+        if (commission) {
+            const number = (text) => Number(text.replace(/,/g, ''));
+            return [commission[1], String(Math.max(0, number(commission[3]) - number(commission[2])))];
+        }
+        const [, name, left] = /^(.+?): ([\d.,]+) /.exec(label) ?? [];
+        return name ? [name, left] : [];
+    }
+
+    /** @param {{who?: string, extra?: string[]}} options Who pays, and lines to add after what it pays */
+    function projectProfit(kind, name, shown, left, { who = 'project', extra = [] } = {}) {
         // A price per m³ can be a few credits, where rounding to whole ones would mislead
         const sum = (value) =>
             Math.abs(value) < 100 ? value.toLocaleString(undefined, { maximumFractionDigits: 2 }) : credits(value);
@@ -2963,7 +3100,7 @@
         const hour = printed && profit !== null ? profit / (worth.seconds / 3600) : null;
         const unit = printed ? 'item' : 'm³';
         const remaining = Number(left.replace(/,/g, ''));
-        const lines = [`The project pays ${sum(pays)} for each ${unit}.`];
+        const lines = [`The ${who} pays ${sum(pays)} for each ${unit}.`, ...extra];
         if (printed) {
             const parts = Object.entries(worth.materials).map(([material, n]) => `${amount(n)} ${words(material)}`);
             lines.push(`Materials: ${parts.join(', ')}`);
@@ -3001,7 +3138,7 @@
         if (data.pricesAt) lines.push(`Prices ${duration(serverNow() - data.pricesAt)} old.`);
         lines.push('Leaves out standing, fuel, travel, fees, and time spent mining or refining. Estimated by the tracker.');
         const text = profit === null ? '–' : `${gain(profit)}${hour === null ? '' : `\n${gain(hour)}/h`}`;
-        return { text, title: lines.join('\n'), profit };
+        return { text, title: lines.join('\n'), profit, hour, gain };
     }
 
     // ---- What mining to fill each buy order would earn, on the market's order book
@@ -3797,6 +3934,13 @@
                     'would save beside it. On: where one is at least a fifth quicker and saves a minute or more, and you ' +
                     'have a silver coin, trips are reckoned by slingshot. The Asteroids tab always shows both.'
             ),
+            element('h4', { textContent: 'Now tab' }),
+            setting(
+                'nowIdle',
+                'Show idle facilities',
+                'Lists, under Could be doing, each refinery, printer and fabricator with nothing of yours running, ' +
+                    'at stations where you have had a job. As of your last visit there.'
+            ),
             ...mapSettings(),
             element('h4', { textContent: 'Prices' }),
             element('label', { title: prices.title }, ['Value things ', prices]),
@@ -3905,7 +4049,7 @@
         ['needs', 'Needs you', 'Something has stopped, or will within the hour.'],
         ['collect', 'Ready to collect', 'Finished and waiting for you.'],
         ['underway', 'Under way', 'Queued already. Nothing to do until it finishes.'],
-        ['could', 'Could be doing', 'Nothing is wrong: machines with no work, and daily tasks still open.'],
+        ['could', 'Could be doing', 'Nothing is wrong: daily tasks still open, and machines with no work if Settings shows them.'],
     ];
 
     /**
@@ -3971,7 +4115,7 @@
                 });
             }
             // Idle is only claimed where you work, and where every job the game counts is on record
-            if (!station.used || !station.checkedAt || station.jobCount > mine.length) continue;
+            if (!ui.nowIdle || !station.used || !station.checkedAt || station.jobCount > mine.length) continue;
             for (const machine of station.machines ?? []) {
                 const service = SERVICES[machine];
                 if (!service) continue;
@@ -5018,17 +5162,50 @@
         return REFINED_FROM[row.id] && row.short > 0 ? Math.max(1, Math.ceil(units * each)) / refineSpeed() : 0;
     }
 
+    /** The ore you hold that a material row counts on: m³ of ore, and the m³ it refines into */
+    function oreUse(row) {
+        if (REFINED_FROM[row.id] || MINED_ALLOYS[row.id] || !(row.ore > 0)) return { raw: 0, refined: 0, held: 0 };
+        const held = oreHeld(row.id).total;
+        const share = Math.min(1, Math.max(0, row.needed - row.refined - row.coming) / row.ore);
+        return { raw: held * share, refined: row.ore * share, held };
+    }
+
+    const orePerSecond = (id) => (id === 'water' ? 5 : 10);
+
     /**
      * Seconds to refine the ore a material row counts on: what you hold that it uses, and what the first spot it
      * suggests would have you mine. 10 s a m³ of ore, 5 for ice.
      */
     function oreSeconds(row) {
         if (REFINED_FROM[row.id] || MINED_ALLOYS[row.id]) return 0;
-        const held = oreHeld(row.id).total;
-        const used = row.ore > 0 ? held * Math.min(1, Math.max(0, row.needed - row.refined - row.coming) / row.ore) : 0;
+        const used = oreUse(row).raw;
         const mined = row.short > 0 ? (sources(row)[0]?.way?.ore ?? 0) : 0;
         const ore = used + mined;
-        return ore > 0 ? Math.ceil(ore * (row.id === 'water' ? 5 : 10)) / refineSpeed() : 0;
+        return ore > 0 ? Math.ceil(ore * orePerSecond(row.id)) / refineSpeed() : 0;
+    }
+
+    /** A line for refining the ore you hold that a row counts on, or null when there is none */
+    function heldOreLine(row) {
+        const { raw, refined, held } = oreUse(row);
+        if (!(raw > 0.005)) return null;
+        const name = words(row.id);
+        const speed = refineSpeed();
+        const seconds = Math.ceil(raw * orePerSecond(row.id)) / speed;
+        const places = oreHeld(row.id).places.map((entry) => `${amount(entry.total)} m³ ${entry.place}`);
+        const title = [
+            `Have counts your ${name} ore as the ${name} it refines into. Refining ${amount(raw)} m³ of it makes ` +
+                `${amount(refined)} m³.`,
+            `Your ${name} ore: ${places.join(', ')}.` + (raw < held - 0.005 ? ` This build needs ${amount(raw)} m³ of it.` : ''),
+            `${orePerSecond(row.id)} s per m³ of ore` +
+                (speed !== 1 ? `, ${Math.round((speed - 1) * 100)}% faster with your talent` : '') +
+                `. Half that at a ${name} outpost. Included in the build time above, under refining.`,
+        ].join('\n');
+        return {
+            where: [mark(`Refine ${amount(raw)} ore`, title)],
+            refined: amount(refined),
+            time: mark(duration(seconds), title),
+            keep: true,
+        };
     }
 
     /** How long refining what a row is short of takes, with your refining talent */
@@ -5049,7 +5226,13 @@
 
     /** Where to mine a material, from the asteroids seen so far. The first line is the one to go by */
     function sources(row) {
-        if (!sourceCache.has(row)) sourceCache.set(row, findSources(row));
+        if (!sourceCache.has(row)) {
+            const lines = findSources(row);
+            // The ore you hold still needs refining: in place of a plain "Enough", or under the other lines
+            const refine = heldOreLine(row);
+            const plain = !row.short && !row.move;
+            sourceCache.set(row, refine ? (plain ? [refine] : [...lines, refine]) : lines);
+        }
         return sourceCache.get(row);
     }
 
@@ -5217,8 +5400,8 @@
         const lines = sources(entry);
         const cards = lines.map((line) => line.card).filter(Boolean);
         const open = cards.length > 0 && openSources.has(entry.id);
-        // Opened, the box below covers every spot, so only the first line stays
-        const rows = (open ? lines.slice(0, 1) : lines).map((line, index) =>
+        // Opened, the box below covers every spot, so only the first line stays, and refining what you hold
+        const rows = (open ? lines.filter((line, index) => !index || line.keep) : lines).map((line, index) =>
             row([
                 ...(index ? ['', '', '', ''] : cells),
                 element('span', {}, line.where),
@@ -5622,13 +5805,20 @@
         // Refining the ore and alloys still needed. Not in the total, which starts from refined materials
         const refining = plan.materials.reduce((sum, row) => sum + alloySeconds(row) + oreSeconds(row), 0);
         const total = work(scratch, 'p') + work(scratch, 'f') + work(scratch, 's');
-        // What you hold, with anything still in production in parentheses. Hovering says where it is.
-        const holding = (id, type, total, coming) =>
-            element('span', {
+        // What you hold, with anything still in production in parentheses. Hovering says where it is. Ore you hold is
+        // shown apart, as the m³ it refines into
+        const holding = (id, type, total, coming, ore = 0) => {
+            const held = ore > 0.005 ? `${amount(total - ore)} + ${amount(ore)} ore` : amount(total);
+            const where = whereabouts(id, type, plan.where, plan.made, plan.skipped);
+            return element('span', {
                 className: 'explained',
-                textContent: coming > 0 ? `${amount(total)} (+${amount(coming)})` : amount(total),
-                title: whereabouts(id, type, plan.where, plan.made, plan.skipped),
+                textContent: coming > 0 ? `${held} (+${amount(coming)})` : held,
+                title:
+                    ore > 0.005
+                        ? `${where}\n\n"ore" is ${words(id)} ore you hold, as the m³ it refines into. It still needs refining.`
+                        : where,
             });
+        };
         const waiting = () => plan.jobs.reduce((sum, part) => sum + waitingOn(plan, part, speeds), 0);
         // Remaining and total for one row of the jobs table
         const jobTime = (part) =>
@@ -5694,11 +5884,11 @@
                 [
                     'Material',
                     'Need',
-                    ['Have', 'Everything you hold. (+ ) is in your jobs, not collected yet'],
+                    ['Have', 'Everything you hold. "+ N ore" is ore you hold, as the m³ it refines into. (+ ) is in your jobs, not collected yet'],
                     ['Short', 'Need, less what you have and what is in production'],
                     ['Where', 'Click a row for the ore, the flying and mining time, and why mining would stop.'],
-                    ['Refined', 'm³ that spot gets you'],
-                    ['Time', 'Flying there and mining that much'],
+                    ['Refined', 'm³ that spot, or refining the ore you hold, gets you'],
+                    ['Time', 'Flying there and mining that much, or refining it'],
                 ],
                 plan.materials.flatMap((entry) => {
                     return materialRows(entry, [
@@ -5713,7 +5903,7 @@
                                       .join('\n'),
                               })
                             : amount(entry.needed),
-                        holding(entry.id, 'refined', entry.refined + entry.ore, entry.coming),
+                        holding(entry.id, 'refined', entry.refined + entry.ore, entry.coming, entry.ore),
                         element('span', { textContent: amount(entry.short), className: entry.short ? '' : 'ready' }),
                     ]);
                 })
@@ -7964,8 +8154,10 @@
         new MutationObserver(() => {
             showHoverProfit();
             showMarketStock();
+            showMarketCost();
             showRefineTimes();
             showProjectProfit();
+            showContractProfit();
             showBuyRates();
             showFlightTime();
             showProjectNotices();
@@ -8107,10 +8299,12 @@
             showTaskTimes();
             showTileProfit();
             showProjectProfit();
+            showContractProfit();
             showBuyRates();
             showFlightTime();
             showProjectNotices();
             showMarketStock();
+            showMarketCost();
             showMaxButton();
             showRefineTimes();
             filterNotices();
