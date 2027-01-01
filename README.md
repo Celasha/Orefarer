@@ -36,7 +36,8 @@ production and what your asteroids hold, and helps plan mining, hauling and craf
   one gains over selling its materials, and per hour of making it. Hovering a requirement adds the same profit to the
   card.
 - **Contracts:** beside each station contract's refresh time, the profit on delivering all it asks for, and per hour of
-  making them. A reward of goods is valued at the market price.
+  making them. A reward of goods is valued at the market price, and where a contract offers a choice, the best one
+  counts, with the others in the tooltip.
 - **Buy orders:** under each one for ore or refined material, the credits per minute of flying out and mining it at
   the best spot seen. ⚠ marks a spot not seen for over 12 hours.
 - **Market:** the game's product list shows how many of each you have at the station you are at and in your cargo.

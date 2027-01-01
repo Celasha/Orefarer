@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Orefarer Tracker
 // @namespace    orefarer-tools
-// @version      1.25.2
+// @version      1.25.3
 // @description  Tracks your production jobs and asteroid deposits, and plans drone hauling. Sends nothing to the game. Optionally presses max in the refine dialog, and shares asteroid sightings with a map server you run (both off by default).
 // @author       Celasha and Claude, thank you to Bromancing_Llama, creator of the Orefarer Tools wiki and calculators
 // @license      CC-BY-NC-SA-4.0
@@ -21,7 +21,7 @@
 (function () {
     'use strict';
 
-    const VERSION = '1.25.2'; // Shown under Settings. Keep the same as @version above
+    const VERSION = '1.25.3'; // Shown under Settings. Keep the same as @version above
     const DATA_KEY = 'orefarerTracker.data';
     const UI_KEY = 'orefarerTracker.ui';
     const SERVICES = { refiners: 'Refine', '3d_printers': 'Print', factories: 'Fabricate' };
@@ -438,8 +438,14 @@
         };
     }
 
+    /**
+     * The item a tuned module is. Tuning renames it, with the rank and how much of the bonus is used:
+     * veyran_invar_laser__t2_4710630000 is a Veyran Invar Laser. Matches the game's own pattern
+     */
+    const untuned = (id) => (typeof id === 'string' ? id.replace(/__t[1-5](?:_[1-9]\d{0,10})?$/, '') : id);
+
     const storedItem = ({ materialId, itemId, kind, quality, amount }) => ({
-        id: materialId ?? itemId,
+        id: untuned(materialId ?? itemId),
         kind,
         quality,
         amount: Number(amount),
@@ -507,7 +513,7 @@
 
     const marketItem = (entry, quantity) => ({
         key: entry.id,
-        id: entry.itemId ?? entry.materialId,
+        id: untuned(entry.itemId ?? entry.materialId),
         kind: entry.kind,
         quality: entry.quality,
         amount: Number(quantity),
@@ -937,7 +943,7 @@
             // Modules kept in your home station's equipment hold
             equipment: (self.home?.equipmentHold ?? []).map((entry) => ({
                 kind: entry.kind ?? 'printed',
-                id: entry.itemId ?? entry.materialId,
+                id: untuned(entry.itemId ?? entry.materialId),
                 amount: entry.amount ?? 1,
             })),
             // Everything fitted to your ships, the one you are flying included
@@ -945,7 +951,7 @@
                 Object.values(ship.equipment ?? {})
                     .flat()
                     .filter((part) => part?.id)
-                    .map(({ id }) => ({ id, ship: ship.customName || ship.name || 'a ship' }))
+                    .map(({ id }) => ({ id: untuned(id), ship: ship.customName || ship.name || 'a ship' }))
             ),
             drones: (self.drones ?? []).map(({ itemId, enabled, enabledAt, state, waitReason, fuel }) => ({
                 itemId,
@@ -957,7 +963,7 @@
             })),
             fuelType: self.droneFuelType ?? 'fuel',
             slots: (self.cargo?.slots ?? []).map(({ itemId, kind, quality, amount }) => ({
-                itemId,
+                itemId: untuned(itemId),
                 kind,
                 quality,
                 amount: Number(amount),
@@ -2999,21 +3005,23 @@
             if (!footer) continue;
             const slot = contract.querySelector('.contract-exchange > .cargo-slot');
             const asked = /^(.+?) · Stored \/ Required ([\d.,]+) \/ ([\d.,]+)/.exec(slot?.getAttribute('aria-label') ?? '');
-            const offer = contract.querySelector('.contract-reward-action');
-            const label = offer?.getAttribute('aria-label') ?? '';
             let found = null;
             if (asked && data.prices) {
                 const [, name, , needed] = asked;
                 const count = number(needed);
-                let reward = null;
-                const extra = [];
-                const paid = /^Get ([\d.,]+) credits for /.exec(label);
-                const goods = /^Get ([\d.,]+) (m³ )?(.+?) for [\d.,]+ /.exec(label);
-                if (paid) {
-                    reward = number(paid[1]);
-                    extra.push(`The reward is ${credits(reward)} C for all ${amount(count)}.`);
-                } else if (goods) {
-                    const [, quantity, , item] = goods;
+                // Each reward on offer, valued. Where the contract says OR, the best of them is the one counted
+                const options = [...contract.querySelectorAll('.contract-reward-action')].map((offer) => {
+                    const label = offer.getAttribute('aria-label') ?? '';
+                    const paid = /^Get ([\d.,]+) credits for /.exec(label);
+                    if (paid) {
+                        const value = number(paid[1]);
+                        return { value, what: `${credits(value)} C`, lines: [] };
+                    }
+                    const goods = /^Get ([\d.,]+) (m³ )?(.+?) for [\d.,]+ /.exec(label);
+                    if (!goods) return null;
+                    const [, quantity, volume, item] = goods;
+                    const size = number(quantity);
+                    const what = `${amount(size)}${volume ? ' m³' : ''} ${item}`;
                     const kind = offer.querySelector('[data-category]')?.getAttribute('data-category') ?? '';
                     const key = Object.keys(data.prices).find(
                         (entry) =>
@@ -3021,12 +3029,38 @@
                             words(entry.split(':')[1]).toLowerCase() === item.toLowerCase()
                     );
                     const price = key ? anyPrice(key) : null;
-                    const what = `${amount(number(quantity))}${goods[2] ? ' m³' : ''} ${item}`;
-                    if (price) {
-                        reward = number(quantity) * price.price;
-                        const side = price.side === 'buy' ? 'best buy order' : 'asking price';
-                        extra.push(`The reward is ${what}, worth ${credits(reward)} C at the ${side}.`);
-                    } else extra.push(`The reward is ${what}. No price seen for it, so there is no profit figure.`);
+                    if (!price) return { value: null, what, lines: [`No price seen for ${item}.`] };
+                    const value = size * price.price;
+                    const side = price.side === 'buy' ? 'best buy order' : 'asking price';
+                    const lines = [];
+                    // A buy order only takes so much at its price
+                    const top = price.side === 'buy' ? topOrder(key, 'buy') : null;
+                    if (top && top.quantity < size - 0.005) {
+                        lines.push(
+                            `The best bid takes only ${amount(top.quantity)}${volume ? ' m³' : ''} at that price; ` +
+                                'the rest would sell for less.'
+                        );
+                    }
+                    return { value, what: `${what}, worth ${credits(value)} C at the ${side}`, lines };
+                }).filter(Boolean);
+                const priced = options.filter((option) => option.value !== null).sort((a, b) => b.value - a.value);
+                const best = priced[0] ?? null;
+                const reward = best ? best.value : null;
+                const extra = [];
+                if (best) {
+                    extra.push(`The reward is ${best.what}, for all ${amount(count)}.`, ...best.lines);
+                    for (const other of options.filter((option) => option !== best)) {
+                        extra.push(
+                            other.value === null
+                                ? `Or ${other.what}. ${other.lines.join(' ')}`
+                                : `Or ${other.what}: ${credits(best.value - other.value)} less.`
+                        );
+                    }
+                } else if (options.length) {
+                    extra.push(
+                        ...options.map((option) => `The reward is ${option.what}. ${option.lines.join(' ')}`),
+                        'So there is no profit figure.'
+                    );
                 }
                 if (reward !== null && count > 0) {
                     found = projectProfit(slot.getAttribute('data-category'), name, (reward / count).toFixed(2), needed, {
@@ -3039,13 +3073,18 @@
                     }
                 } else if (extra.length && count > 0) found = { text: '–', title: extra.join('\n'), profit: null };
             }
-            note(footer, found?.text ?? '', found?.title ?? '', 'font-size:13px;cursor:help;margin-left:12px');
+            const text = found?.text ? `Profit ${found.text.replace(/\n/g, ' ')}` : '';
+            note(footer, text, found?.title ?? '', 'cursor:help;margin:0 auto 0 16px;white-space:nowrap');
             const added = footer.querySelector(':scope > [data-orefarer-note]');
             if (!added) continue;
             added.style.color = found.profit > 0 ? '#6fdc8c' : found.profit < 0 ? '#ff8a80' : '';
-            // Beside the refresh time, ahead of the game's button
+            // Right after the refresh time, in its size. The auto margin keeps the game's button at the far end
             const time = footer.querySelector('small');
-            if (time && time.nextSibling !== added) time.after(added);
+            if (time) {
+                if (time.nextSibling !== added) time.after(added);
+                const size = getComputedStyle(time).fontSize;
+                if (added.style.fontSize !== size) added.style.fontSize = size;
+            }
         }
     }
 
