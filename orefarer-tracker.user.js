@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Orefarer Tracker
 // @namespace    orefarer-tools
-// @version      1.25.3
+// @version      1.25.4
 // @description  Tracks your production jobs and asteroid deposits, and plans drone hauling. Sends nothing to the game. Optionally presses max in the refine dialog, and shares asteroid sightings with a map server you run (both off by default).
 // @author       Celasha and Claude, thank you to Bromancing_Llama, creator of the Orefarer Tools wiki and calculators
 // @license      CC-BY-NC-SA-4.0
@@ -21,7 +21,7 @@
 (function () {
     'use strict';
 
-    const VERSION = '1.25.3'; // Shown under Settings. Keep the same as @version above
+    const VERSION = '1.25.4'; // Shown under Settings. Keep the same as @version above
     const DATA_KEY = 'orefarerTracker.data';
     const UI_KEY = 'orefarerTracker.ui';
     const SERVICES = { refiners: 'Refine', '3d_printers': 'Print', factories: 'Fabricate' };
@@ -887,7 +887,7 @@
                     [ship.equipment?.laser]
                         .flat()
                         .filter(Boolean)
-                        .map(({ id }) => ({ id, ship: ship.customName || ship.name || 'another ship' }))
+                        .map(({ id }) => ({ id: untuned(id), ship: ship.customName || ship.name || 'another ship' }))
                 ),
             cargo: self.cargo?.capacity ?? null,
             flightSeconds: [self.engine].flat().find(Boolean)?.timePerDistance ?? null, // Per unit of distance
@@ -4397,6 +4397,11 @@
             add('Ship cargo', slot.kind, slot.itemId, slot.amount, slot.quality);
         }
         const places = ['your cargo'];
+        // Fitted modules count too: an upgrade uses the one you have, once you take it off
+        if (data.mining?.fitted?.length) {
+            for (const part of data.mining.fitted) add(`Fitted to ${part.ship}`, 'printed', part.id, 1);
+            places.push("your ships' fitted modules");
+        }
         if (data.mining?.equipment?.length) {
             for (const item of data.mining.equipment) add(homePlace(), item.kind, item.id, item.amount);
             places.push('your home equipment hold');
