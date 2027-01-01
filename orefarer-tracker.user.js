@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Orefarer Tracker
 // @namespace    orefarer-tools
-// @version      1.25.7
+// @version      1.25.8
 // @description  Tracks your production jobs and asteroid deposits, and plans drone hauling. Sends nothing to the game. Optionally presses max in the refine dialog, and shares asteroid sightings with a map server you run (both off by default).
 // @author       Celasha and Claude, thank you to Bromancing_Llama, creator of the Orefarer Tools wiki and calculators
 // @license      CC-BY-NC-SA-4.0
@@ -21,7 +21,7 @@
 (function () {
     'use strict';
 
-    const VERSION = '1.25.7'; // Shown under Settings. Keep the same as @version above
+    const VERSION = '1.25.8'; // Shown under Settings. Keep the same as @version above
     const DATA_KEY = 'orefarerTracker.data';
     const UI_KEY = 'orefarerTracker.ui';
     const SERVICES = { refiners: 'Refine', '3d_printers': 'Print', factories: 'Fabricate' };
@@ -5038,12 +5038,19 @@
         const slung = trips * legs.filter((leg) => leg.planned).length;
         const could = legs.filter((leg) => slingSaving(leg) > 0);
         const missing = Math.ceil(way.ore * deposit.quality * (1 - stop.seconds / mine));
+        // Each visit to unload, with the ore brought (drones' share included): refining can start then
+        const round = legs[0].seconds + legs[1].seconds;
+        const visits = Array.from({ length: trips }, (_, index) => ({
+            at: fly + stop.seconds + index * (round + fill.seconds) + legs[0].seconds,
+            ore: setup.rate * (index ? fill.seconds : stop.seconds),
+        }));
         return {
             seconds: fly + mine + away,
             end: deposit,
             ore: way.ore,
             holds: trips + 1,
             slung,
+            visits,
             saving: trips * could.reduce((sum, leg) => sum + slingSaving(leg), 0),
             slings: Array.from({ length: trips }, () => could).flat(),
             title:
@@ -5126,6 +5133,25 @@
         const isHome = (station) => Boolean(homeAt && station && station.x === homeAt.x && station.y === homeAt.y);
         const out = way.fly > 0 && way.trip.planned ? 1 : 0; // A coin for the flight there
         const plans = [];
+        /**
+         * Refining in one lane: each batch starts on the visit that brings it, behind any still running, and the
+         * rest when you arrive at the end. So it runs while you go back for more
+         */
+        const refineQueue = (visits, lastAt, total) => {
+            let done = 0;
+            let left = total;
+            let batches = 0;
+            for (const visit of visits ?? []) {
+                const ore = Math.min(left, visit.ore);
+                if (!(ore > 0.005)) continue;
+                left -= ore;
+                batches += 1;
+                done = Math.max(done, visit.at) + refine(ore);
+            }
+            if (left > 0.005) batches += 1;
+            done = Math.max(done, lastAt) + refine(left);
+            return { done, batches, wait: done - lastAt };
+        };
 
         // Refine near the spot, then as many trips with the metal as your hold needs
         const end = via?.end ?? deposit;
@@ -5139,8 +5165,11 @@
             const there = trips ? travel(station, homeAt) : null;
             const back = trips > 1 ? travel(homeAt, station) : null;
             const carry = trips ? trips * there.seconds + (back ? (trips - 1) * back.seconds : 0) : 0;
+            // Batches can start on earlier visits only where you unloaded here, not at another spot's station
+            const queue = refineQueue(via?.end === deposit ? via.visits : [], got + drop.seconds, ore);
             plans.push({
-                seconds: got + drop.seconds + refine(ore) + carry,
+                seconds: queue.done + carry,
+                refining: { place: station.name, ore, metal, queue },
                 holds: (via ? via.holds : setup.share >= 1 ? 0 : 1) + trips,
                 coins:
                     out + (via?.slung ?? 0) + Number(drop.planned) +
@@ -5148,6 +5177,7 @@
                 text:
                     `Refine at ${station.name}: ${duration(got)} to get the ore, ${duration(drop.seconds)} to ${station.name}, ` +
                     `${duration(refine(ore))} refining ${amount(ore)} m³` +
+                    (queue.batches > 1 ? ` in ${queue.batches} batches, ${duration(queue.wait)} of it after the last hold` : '') +
                     (trips
                         ? `, then ${trips} trip${trips > 1 ? 's' : ''} (${duration(carry)}) taking ${amount(metal)} m³ of ` +
                           `metal to ${homeAt.name}` + (hold > 0 ? '' : ', hold size not seen')
@@ -5165,13 +5195,17 @@
             if (solo.runs === 1 || haul) {
                 const last = travel(deposit, homeAt);
                 const got = haul ? haul.seconds : way.total;
+                const queue = refineQueue(haul?.visits, got + last.seconds, way.ore);
                 plans.push({
-                    seconds: got + last.seconds + refine(way.ore),
+                    seconds: queue.done,
+                    refining: { place: homeAt.name, ore: way.ore, metal: way.ore * deposit.quality, queue },
                     holds: haul ? haul.holds : 1,
                     coins: out + (haul?.slung ?? 0) + Number(last.planned),
                     text:
                         `Refine at ${homeAt.name}: carry every hold of ore there yourself, ${duration(got + last.seconds)} ` +
-                        `to get it home, ${duration(refine(way.ore))} refining ${amount(way.ore)} m³.`,
+                        `to get it home, ${duration(refine(way.ore))} refining ${amount(way.ore)} m³` +
+                        (queue.batches > 1 ? ` in ${queue.batches} batches, ${duration(queue.wait)} of it after the last hold` : '') +
+                        '.',
                 });
             }
         }
@@ -5179,6 +5213,16 @@
         plans.sort((a, b) => a.seconds - b.seconds);
         const [best] = plans;
         const worth = best.coins ? coinWorth() : null;
+        const { place, ore, metal, queue } = best.refining;
+        const refiningTitle = [
+            `Refine ${amount(ore)} m³ of ore into ${amount(metal)} m³ at ${place}: ${duration(refine(ore))} in one lane` +
+                (speed !== 1 ? ', with your talent.' : '.'),
+            queue.batches > 1
+                ? `Start a job each time you unload (${queue.batches} batches), so it runs while you go back to mine. ` +
+                  `You wait ${duration(queue.wait)} after the last hold.`
+                : 'Start it when you unload the ore.',
+            'At whichever station makes All done quicker. Half the time at an outpost that specialises in it.',
+        ].join('\n');
         const title = [
             'From where you are now until it is all refined and at your home station, the quicker way:',
             ...plans.map((plan, index) => `${index ? 'Or' : '✓'} ${duration(plan.seconds)}. ${plan.text}`),
@@ -5187,6 +5231,11 @@
         ].join('\n');
         return {
             whole: mark(duration(best.seconds), title),
+            refining: mark(
+                `${amount(ore)} → ${amount(metal)} m³ · ${duration(refine(ore))}` +
+                    (queue.batches > 1 ? ` · ${queue.batches} batches` : ''),
+                refiningTitle
+            ),
             holds: mark(
                 String(best.holds),
                 'Times you fly a full hold somewhere to unload, ore and metal, the last one included. ' +
@@ -5538,6 +5587,7 @@
         ['total', 'Out and mining', 'Flying there from where you are now, then mining until you have enough or mining stops. One way: the flight back is in All done.'],
         ['all', 'All of it mined', 'Until all the ore is mined, with any trips to unload and come back when mining stops. You are still out at the spot: the flight back is in All done.'],
         ['whole', 'All done', 'Until it is all refined and at your home station: the flight back, refining, and carrying it home included.'],
+        ['refining', 'Refining', 'Ore in, refined out, and the time, at the station the All done reckoning uses. Hover for where and when.'],
         ['holds', 'Holds to unload'],
         ['coins', 'Slingshot coins'],
         ['sling', 'By slingshot', 'All of it mined, if you took the slingshots that would help. Each costs a silver coin.'],
