@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Orefarer Tracker
 // @namespace    orefarer-tools
-// @version      1.25.6
+// @version      1.25.7
 // @description  Tracks your production jobs and asteroid deposits, and plans drone hauling. Sends nothing to the game. Optionally presses max in the refine dialog, and shares asteroid sightings with a map server you run (both off by default).
 // @author       Celasha and Claude, thank you to Bromancing_Llama, creator of the Orefarer Tools wiki and calculators
 // @license      CC-BY-NC-SA-4.0
@@ -21,7 +21,7 @@
 (function () {
     'use strict';
 
-    const VERSION = '1.25.6'; // Shown under Settings. Keep the same as @version above
+    const VERSION = '1.25.7'; // Shown under Settings. Keep the same as @version above
     const DATA_KEY = 'orefarerTracker.data';
     const UI_KEY = 'orefarerTracker.ui';
     const SERVICES = { refiners: 'Refine', '3d_printers': 'Print', factories: 'Fabricate' };
@@ -482,20 +482,30 @@
      * A station's own job list replaces what was saved for it, so collected jobs drop out.
      * An empty list with a non-zero jobCount only means the details were not sent.
      */
-    function readStation(station, viewed = false) {
+    function readStation(station, viewed = false, full = false, exact = false) {
         const known = noteStation(station);
         if (known && station.slotVolume > 0) {
             // Kept for working out the room again when only the used slots change
             Object.assign(known, { slotVolume: station.slotVolume, slotCapacity: station.slotCapacity });
+            data.slotVolume = station.slotVolume; // A slot is the same size at every station: it goes by you
         }
         if (known && station.slotVolume > 0 && Number.isFinite(station.usedSlots)) {
             known.room = Math.max(0, station.slotCapacity - station.usedSlots) * station.slotVolume; // m³ in empty slots
             known.roomAt = serverNow();
         }
-        if (known && Array.isArray(station.inventory)) {
-            if (station.inventory.length || viewed || station.id === data.originId) {
+        // The station in view has just been read in full, so its shorter listing leaves it as it is
+        if (known && !exact && Array.isArray(station.inventory)) {
+            // A full snapshot lists every station's storage, empty ones too. Elsewhere an empty list may only mean a
+            // panel was closed
+            if (station.inventory.length || viewed || full || station.id === data.originId) {
                 known.storage = station.inventory.map(storedItem);
                 known.storageAt = serverNow();
+                // Other stations come without their used slots: one a stack, as the game counts them
+                const slots = station.capacity?.slots ?? station.slotCount;
+                if (!(station.slotVolume > 0) && slots > 0 && data.slotVolume > 0) {
+                    known.room = Math.max(0, slots - station.inventory.length) * data.slotVolume;
+                    known.roomAt = serverNow();
+                }
             }
         }
         if (known && data.selfId && station.market) readMarket(known, station.market);
@@ -1733,12 +1743,13 @@
 
         const origin = body.playerStations?.origin;
         if (origin?.id) data.originId = origin.id;
-        for (const station of [...(body.playerStations?.stations ?? []), origin]) {
-            if (station) readStation(station);
-        }
+        // The station in view first: it carries the slot size the others are reckoned with
         if (body.station) {
             data.dockedId = body.station.id;
             readStation(body.station, true);
+        }
+        for (const station of [...(body.playerStations?.stations ?? []), origin]) {
+            if (station) readStation(station, false, message.type === 'snapshot', station.id === body.station?.id);
         }
         for (const location of Object.values(body.locations ?? {})) readLocation(location);
         if (message.locationPatch) readLocationPatch(message.locationPatch);
