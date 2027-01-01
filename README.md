@@ -17,7 +17,7 @@ production and what your asteroids hold, and helps plan mining, hauling and craf
   one station. The tracker reads the markets you open and the game's own market search, which also gives how much each
   order is for. Hover a price for its station, distance and age.
 - **Craft:** materials, parts, refining and total build time for an item you search for, and where to mine what you are short of,
-  counting your lasers, drones and hold. Trips are reckoned flying straight, with what a slingshot would save shown
+  counting your lasers, hold and drones (only where your hold cannot take it all). Trips are reckoned flying straight, with what a slingshot would save shown
   beside them (Settings can plan by slingshot instead); hover one for its departure and arrival slingshots. Where your hold fills first, it shows how long all of it takes:
   by unloading and coming back, or by finishing somewhere that does not stop, whichever is quicker.
   Click a material to compare spots side by side, always including the one nearest a station and the richest one: time until
@@ -86,8 +86,9 @@ but it does operate the game, so use it at your own risk.
 
 Nothing leaves your browser unless you set up **Shared asteroid map** under ⚙ Settings, with the address of a map server
 your group runs and your own key for it. Then, every 30 seconds, it sends the asteroids you have seen (the tile, its
-deposits, and when) and fetches the ones others have seen. It never sends your position, route, cargo, credits or
-anything else. The server is yours to run; this script does not come with one.
+deposits, and when) and fetches the ones others have seen. It also sends the game's list of stations (name, tile, type,
+faction, specialty) and hotspots (tile, material), which every player gets alike, for the map page. It never sends your
+position, route, cargo, credits, storage or anything else. The server is yours to run; this script does not come with one.
 
 ## Credits
 

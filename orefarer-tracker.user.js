@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Orefarer Tracker
 // @namespace    orefarer-tools
-// @version      1.25.8
-// @description  Tracks your production jobs and asteroid deposits, and plans drone hauling. Sends nothing to the game. Optionally presses max in the refine dialog, and shares asteroid sightings with a map server you run (both off by default).
+// @version      1.26.0
+// @description  Tracks your production jobs and asteroid deposits, and plans drone hauling. Sends nothing to the game. Optionally presses max in the refine dialog, and shares asteroid sightings (and the game's station and hotspot lists) with a map server you run (both off by default).
 // @author       Celasha and Claude, thank you to Bromancing_Llama, creator of the Orefarer Tools wiki and calculators
 // @license      CC-BY-NC-SA-4.0
 // @match        https://play.orefarer.space/*
@@ -21,7 +21,7 @@
 (function () {
     'use strict';
 
-    const VERSION = '1.25.8'; // Shown under Settings. Keep the same as @version above
+    const VERSION = '1.26.0'; // Shown under Settings. Keep the same as @version above
     const DATA_KEY = 'orefarerTracker.data';
     const UI_KEY = 'orefarerTracker.ui';
     const SERVICES = { refiners: 'Refine', '3d_printers': 'Print', factories: 'Fabricate' };
@@ -664,10 +664,13 @@
 
     // ---------------------------------------------------------------- Shared asteroid map
     // Off unless you give it a server and key in Settings. Only asteroids you see yourself are sent: the tile, what is
-    // in it and when. Never your position, route, cargo or anything else. What comes back is checked before use.
+    // in it and when. Also the game's station and hotspot lists, the same for every player. Never your position,
+    // route, cargo or anything else. What comes back is checked before use.
 
     const SYNC_EVERY = 30; // Seconds between visits to the map server
     const RESEND_AFTER = 1800; // An unchanged asteroid is sent again after this long, so the map knows it is still there
+    const PLACES_EVERY = 3600; // Stations and hotspots go when they change, and at least this often
+    let placesSent = { look: null, at: 0 };
     const outbox = new Map(); // 'x,y' -> { sighting, look }, your sightings waiting to go
     const sent = new Map(); // 'x,y' -> { at, look } of the last one sent
     let syncing = false;
@@ -732,6 +735,27 @@
         return changed;
     }
 
+    /**
+     * The game's public lists, the same for every player: each station's name, tile, type, faction, specialty and
+     * phase, and each hotspot's tile and material. Nothing of yours: not your storage, jobs, or which you use
+     */
+    function publicPlaces() {
+        const stations = Object.values(data.stations)
+            .filter((station) => station.name && Number.isInteger(station.x) && Number.isInteger(station.y))
+            .map(({ name, x, y, stationType, faction, specialty, phase }) => ({
+                name,
+                x,
+                y,
+                type: stationType ?? null,
+                faction: faction ?? null,
+                specialty: specialty ?? null,
+                phase: phase ?? null,
+            }))
+            .sort((a, b) => a.x - b.x || a.y - b.y);
+        const hotspots = (data.hotspots ?? []).map(({ x, y, materialId }) => ({ x, y, material: materialId }));
+        return { stations, hotspots };
+    }
+
     /** Sends your new sightings, then fetches everyone's since last time */
     async function syncMap() {
         if (!sharing() || syncing) return;
@@ -745,6 +769,7 @@
             if (data.mapFor !== base) {
                 Object.assign(data, { mapFor: base, mapSince: 0 });
                 sent.clear();
+                placesSent = { look: null, at: 0 };
                 for (const [key, asteroid] of Object.entries(data.asteroids)) queueSighting(key, asteroid, asteroid.seenAt);
             }
             const batch = [...outbox.entries()].slice(0, 500);
@@ -760,6 +785,15 @@
                     sent.set(key, { at: entry.sighting.seenAt, look: entry.look });
                 }
                 mapStatus.sent += batch.length;
+            }
+            const places = publicPlaces();
+            const look = JSON.stringify(places);
+            const due = look !== placesSent.look || serverNow() - placesSent.at >= PLACES_EVERY;
+            if ((places.stations.length || places.hotspots.length) && due) {
+                const sentPlaces = await fetch(`${base}/places`, { method: 'POST', headers, body: look });
+                // A server from before stations and hotspots answers 404: asteroids still work with it
+                if (sentPlaces.status === 401) throw failed(sentPlaces);
+                placesSent = { look, at: serverNow() };
             }
             const answer = await fetch(`${base}/asteroids?since=${data.mapSince ?? 0}`, { headers });
             if (!answer.ok) throw failed(answer);
@@ -3955,8 +3989,9 @@
                     {
                         title:
                             'Sends the asteroids you see to a map server your group runs, and adds the ones others have seen ' +
-                            'to your Asteroids and Map tabs. Only the tile, its deposits and when it was seen are sent: never ' +
-                            'your position, route, cargo or anything else. Nothing goes to the game.',
+                            'to your Asteroids and Map tabs. Only the tile, its deposits and when it was seen are sent, with ' +
+                            "the game's station and hotspot lists, which every player gets alike: never your position, route, " +
+                            'cargo or anything else. Nothing goes to the game.',
                     },
                     [box, ' Share asteroids with a map server']
                 ),
@@ -4730,11 +4765,16 @@
     /** One deposit as a way to get an amount of refined material: how long, and whether it stops before then */
     function supply(deposit, short, drones, spares, emptyHold = true) {
         const ore = short / deposit.quality;
-        const setup = miningSetup(deposit, drones, spares);
+        let setup = miningSetup(deposit, drones, spares);
         if (!setup) return null;
         const mine = ore / setup.rate;
+        // Drones only where they help: if your hold takes it all anyway, they would burn fuel for nothing
+        if (setup.share > 0) {
+            const alone = { ...setup, share: 0 };
+            if (miningLimit(deposit, [], alone, emptyHold).seconds >= mine) setup = { ...alone, dronesIdle: true };
+        }
         // For a trip you have yet to make, you can unload first
-        const stop = miningLimit(deposit, drones, setup, emptyHold);
+        const stop = miningLimit(deposit, setup.dronesIdle ? [] : drones, setup, emptyHold);
         const trip = travel(data.position, deposit);
         const fly = deposit.distance > 0 ? trip.seconds : 0;
         const runs = stop.seconds >= mine ? 1 : Math.ceil(mine / Math.max(stop.seconds, 1));
@@ -4744,7 +4784,10 @@
     const mark = (textContent, title, className = 'explained') => element('span', { className, textContent, title });
 
     /** What share the drones take, and the fuel they burn doing it over that long */
-    function carrying({ share, station, rate }, seconds, drones) {
+    function carrying({ share, station, rate, dronesIdle }, seconds, drones) {
+        if (dronesIdle) {
+            return mark('not needed', 'Your hold takes all of it, so drones would only burn fuel. Leave them docked.');
+        }
         if (!(share > 0)) {
             const reach = Math.max(0, ...drones.map((drone) => drone.range));
             return mark(
@@ -4786,11 +4829,13 @@
             changes.push(`Set your drones to carry ${words(material)}.`);
         }
         const carried =
-            setup.share >= 1
-                ? `Drones can carry all of it to ${setup.station.name}.`
-                : setup.share > 0
-                  ? `Drones carry about ${Math.round(setup.share * 100)}% of it to ${setup.station.name}.`
-                  : 'Your drones cannot reach a drop-off station from here.';
+            setup.dronesIdle
+                ? 'Your hold takes all of it: no drones needed.'
+                : setup.share >= 1
+                  ? `Drones can carry all of it to ${setup.station.name}.`
+                  : setup.share > 0
+                    ? `Drones carry about ${Math.round(setup.share * 100)}% of it to ${setup.station.name}.`
+                    : 'Your drones cannot reach a drop-off station from here.';
         const unchecked =
             setup.share > 0 && setup.station.room === undefined
                 ? [`Room at ${setup.station.name} is not checked. Open it in the game.`]
