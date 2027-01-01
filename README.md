@@ -84,11 +84,14 @@ but it does operate the game, so use it at your own risk.
 
 ## Sending data elsewhere
 
-Nothing leaves your browser unless you set up **Shared asteroid map** under ⚙ Settings, with the address of a map server
-your group runs and your own key for it. Then, every 30 seconds, it sends the asteroids you have seen (the tile, its
-deposits, and when) and fetches the ones others have seen. It also sends the game's list of stations (name, tile, type,
-faction, specialty) and hotspots (tile, material), which every player gets alike, for the map page. It never sends your
-position, route, cargo, credits, storage or anything else. The server is yours to run; this script does not come with one.
+Nothing leaves your browser unless you turn on **Shared asteroid map** under ⚙ Settings and enter your member key (ask
+Celasha for one). Then, every 30 seconds, it sends the asteroids you have seen (the tile, its deposits, and when) to
+the [shared map](https://orefarer-map.orefasha-map.workers.dev) and fetches the ones others have seen. It also sends the
+game's list of stations (name, tile, type, faction, specialty) and hotspots (tile, material), which every player gets
+alike, for the map page. It never sends your position, route, cargo, credits, storage or anything else.
+
+Anyone can look at the map. Finds show there 12 hours after they are made, without who made them; a member key or a
+daily trial code shows them live.
 
 ## Credits
 

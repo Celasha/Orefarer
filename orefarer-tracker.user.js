@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Orefarer Tracker
 // @namespace    orefarer-tools
-// @version      1.26.0
-// @description  Tracks your production jobs and asteroid deposits, and plans drone hauling. Sends nothing to the game. Optionally presses max in the refine dialog, and shares asteroid sightings (and the game's station and hotspot lists) with a map server you run (both off by default).
+// @version      1.26.1
+// @description  Tracks your production jobs and asteroid deposits, and plans drone hauling. Sends nothing to the game. Optionally presses max in the refine dialog, and shares asteroid sightings (and the game's station and hotspot lists) on a shared map (both off by default).
 // @author       Celasha and Claude, thank you to Bromancing_Llama, creator of the Orefarer Tools wiki and calculators
 // @license      CC-BY-NC-SA-4.0
 // @match        https://play.orefarer.space/*
@@ -21,7 +21,7 @@
 (function () {
     'use strict';
 
-    const VERSION = '1.26.0'; // Shown under Settings. Keep the same as @version above
+    const VERSION = '1.26.1'; // Shown under Settings. Keep the same as @version above
     const DATA_KEY = 'orefarerTracker.data';
     const UI_KEY = 'orefarerTracker.ui';
     const SERVICES = { refiners: 'Refine', '3d_printers': 'Print', factories: 'Fabricate' };
@@ -364,8 +364,7 @@
         market: 'all', // Whose prices: 'all' (the best of every market seen), 'here', or a station's 'x,y'
         nowIdle: false, // List idle facilities on the Now tab, under Could be doing
         planSlingshots: false, // Plan trips by slingshot where one is clearly quicker. Off: fly straight, slingshots shown beside
-        mapShare: false, // Share asteroid sightings with a map server. Off unless you set one up
-        mapServer: '', // Its address, https://...
+        mapShare: false, // Share asteroid sightings with the shared map. Off unless you turn it on, with a key
         mapKey: '', // Your key for it
         profitSort: 'hour',
         profitReverse: false,
@@ -675,7 +674,8 @@
     const sent = new Map(); // 'x,y' -> { at, look } of the last one sent
     let syncing = false;
     const mapStatus = { at: null, error: null, sent: 0, received: 0 };
-    const mapBase = () => (ui.mapServer ?? '').trim().replace(/\/+$/, '');
+    const MAP_SERVER = 'https://orefarer-map.orefasha-map.workers.dev'; // The shared map, run by the script's author
+    const mapBase = () => MAP_SERVER;
     const sharing = () => Boolean(ui.mapShare && /^https:\/\/[^\s/]+$/.test(mapBase()) && ui.mapKey?.trim());
     const materialId = (name) => String(name).toLowerCase().replace(/ /g, '_');
 
@@ -3973,7 +3973,7 @@
             node.textContent = !ui.mapShare
                 ? 'Off.'
                 : !sharing()
-                  ? 'Needs an https:// address and your key.'
+                  ? 'Needs your key.'
                   : mapStatus.error
                     ? `Not working: ${mapStatus.error}.`
                     : mapStatus.at
@@ -3988,16 +3988,26 @@
                     'label',
                     {
                         title:
-                            'Sends the asteroids you see to a map server your group runs, and adds the ones others have seen ' +
+                            'Sends the asteroids you see to the shared map, and adds the ones others have seen ' +
                             'to your Asteroids and Map tabs. Only the tile, its deposits and when it was seen are sent, with ' +
                             "the game's station and hotspot lists, which every player gets alike: never your position, route, " +
                             'cargo or anything else. Nothing goes to the game.',
                     },
-                    [box, ' Share asteroids with a map server']
+                    [box, ' Share asteroids on the shared map']
                 ),
             ]),
-            field('mapServer', 'Address', 'url', 'https://…workers.dev', 'The map server, as whoever runs it gave it to you'),
-            field('mapKey', 'Your key', 'password', '', 'Your own key for that server. Keep it to yourself'),
+            element('div', {}, [
+                element('a', {
+                    href: MAP_SERVER,
+                    target: '_blank',
+                    rel: 'noopener noreferrer',
+                    textContent: 'Open the shared map',
+                    title:
+                        'Anyone can look. Finds show there 12 hours after they are made; a member key or a trial code ' +
+                        'shows them live.',
+                }),
+            ]),
+            field('mapKey', 'Your key', 'password', '', 'Your own member key for the shared map. Ask Celasha for one, and keep it to yourself'),
             status,
         ];
     }
