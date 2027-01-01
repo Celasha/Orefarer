@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Orefarer Tracker
 // @namespace    orefarer-tools
-// @version      1.26.4
+// @version      1.26.5
 // @description  Tracks your production jobs and asteroid deposits, and plans drone hauling. Sends nothing to the game. Optionally presses max in the refine dialog, and shares asteroid sightings (and the game's station and hotspot lists) on a shared map (both off by default).
 // @author       Celasha and Claude, thank you to Bromancing_Llama, creator of the Orefarer Tools wiki and calculators
 // @license      CC-BY-NC-SA-4.0
@@ -21,7 +21,7 @@
 (function () {
     'use strict';
 
-    const VERSION = '1.26.4'; // Shown under Settings. Keep the same as @version above
+    const VERSION = '1.26.5'; // Shown under Settings. Keep the same as @version above
     const DATA_KEY = 'orefarerTracker.data';
     const UI_KEY = 'orefarerTracker.ui';
     const SERVICES = { refiners: 'Refine', '3d_printers': 'Print', factories: 'Fabricate' };
@@ -1069,6 +1069,10 @@
             slotCapacity: self.cargo?.slotCapacity ?? null,
             slotVolume: self.cargo?.slotVolume ?? null,
             usedSlots: self.cargo?.usedSlots ?? null,
+            // The cargo above is as of this moment. The game plays the next seconds forward itself, as far as the
+            // simulation it was sent goes, until the next update
+            cargoFrom: Number.isFinite(self.mining?.cargoSimulation?.startedAt) ? self.mining.cargoSimulation.startedAt : null,
+            cargoFor: Array.isArray(self.mining?.cargoSimulation?.amounts) ? self.mining.cargoSimulation.amounts.length : 0,
             unload: self.droneStation ? { id: self.droneStation.id, x: self.droneStation.x, y: self.droneStation.y } : null,
             haulOre: self.droneStation?.oreId ?? null, // The one ore drones are set to carry, or 'all'
             paused: Boolean(self.mining?.paused),
@@ -4313,11 +4317,22 @@
         }
         for (const cause of (mining && miningOutlook()?.causes) || []) {
             if (!(cause.stops > 0 && cause.stops < SOON)) continue;
+            // Worked out again every second, as the tab is not rebuilt just because the time changed
+            const latest = () => miningOutlook()?.causes.find((entry) => entry.name === cause.name) ?? null;
             items.push({
                 group: 'needs',
-                what: `${cause.name} in ~${duration(cause.stops)}`,
+                what: `${cause.name} in `,
                 key: cause.name, // The time changes every second, which is no reason to rebuild
-                title: `${cause.detail}. Mining stops then and does not start again by itself.`,
+                live: () => {
+                    const current = latest();
+                    return current ? `~${duration(Math.max(0, current.stops))}` : '—';
+                },
+                liveTitle: () => {
+                    const current = latest();
+                    return current
+                        ? `${current.detail}. Mining stops then and does not start again by itself.`
+                        : 'No longer expected. It will go from this list when the tab next updates.';
+                },
                 point: here,
             });
         }
@@ -4406,6 +4421,10 @@
                     item.live
                         ? timed('span', (node) => {
                               node.textContent = item.what + item.live();
+                              if (item.liveTitle) {
+                                  node.className = 'explained';
+                                  node.title = item.liveTitle();
+                              }
                           })
                         : what ?? item.what,
                     where,
@@ -6736,9 +6755,16 @@
         const now = serverNow();
 
         const sameOre = (mining.slots ?? []).filter((slot) => slot.itemId === material && slot.kind === 'raw');
-        const holdFree =
+        // Less what has been mined since the cargo was sent, as the game's own time until full counts it
+        const sentAgo = mining.cargoFrom === null || mining.cargoFrom === undefined
+            ? 0
+            : Math.min(Math.max(0, now - mining.cargoFrom), mining.cargoFor ?? 0);
+        const holdFree = Math.max(
+            0,
             sameOre.reduce((sum, slot) => sum + Math.max(0, mining.slotVolume - slot.amount), 0) +
-            Math.max(0, mining.slotCapacity - mining.usedSlots) * mining.slotVolume;
+                Math.max(0, mining.slotCapacity - mining.usedSlots) * mining.slotVolume -
+                rate * sentAgo
+        );
 
         // Drones that are really set to carry this ore, and are not stuck
         const { droneSpeed = 1, droneCapacity = 1, droneFuel = 1 } = mining.multipliers;
