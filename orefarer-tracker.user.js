@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Orefarer Tracker
 // @namespace    orefarer-tools
-// @version      1.26.3
+// @version      1.26.4
 // @description  Tracks your production jobs and asteroid deposits, and plans drone hauling. Sends nothing to the game. Optionally presses max in the refine dialog, and shares asteroid sightings (and the game's station and hotspot lists) on a shared map (both off by default).
 // @author       Celasha and Claude, thank you to Bromancing_Llama, creator of the Orefarer Tools wiki and calculators
 // @license      CC-BY-NC-SA-4.0
@@ -21,7 +21,7 @@
 (function () {
     'use strict';
 
-    const VERSION = '1.26.3'; // Shown under Settings. Keep the same as @version above
+    const VERSION = '1.26.4'; // Shown under Settings. Keep the same as @version above
     const DATA_KEY = 'orefarerTracker.data';
     const UI_KEY = 'orefarerTracker.ui';
     const SERVICES = { refiners: 'Refine', '3d_printers': 'Print', factories: 'Fabricate' };
@@ -1673,13 +1673,35 @@
         );
     }
 
+    // The stations drones could use, and each tile's choices among them, kept for one pass of drawing: the same for
+    // every deposit weighed in it. Dropped once the pass is over, so a change to a station shows next time
+    let dropOffPass = null;
+    function dropOffCache() {
+        if (!dropOffPass) {
+            const stations = Object.entries(data.stations)
+                .map(([id, station]) => ({ id, ...station }))
+                .filter((station) => station.x !== undefined && station.phase !== 'construction' && !station.playerBase);
+            dropOffPass = { stations, byTile: new Map() };
+            queueMicrotask(() => (dropOffPass = null));
+        }
+        return dropOffPass;
+    }
+
     /** Stations drones could drop off at: the one set now, then home, then the others, nearest to the deposit first */
     function dropOffChoices(entry) {
+        const { stations, byTile } = dropOffCache();
+        const tile = `${entry.x},${entry.y}`;
+        // Each caller gets its own copy, as some sort it
+        if (!byTile.has(tile)) byTile.set(tile, workOutDropOffs(entry, stations));
+        return byTile.get(tile).map((station) => ({ ...station }));
+    }
+
+    function workOutDropOffs(entry, stations) {
         const away = (station) => Math.hypot(entry.x - station.x, entry.y - station.y);
-        const others = Object.entries(data.stations)
-            .map(([id, station]) => ({ id, ...station }))
-            .filter((station) => station.x !== undefined && station.phase !== 'construction' && !station.playerBase)
-            .sort((a, b) => away(a) - away(b));
+        const others = stations
+            .map((station) => [away(station), station])
+            .sort((a, b) => a[0] - b[0])
+            .map(([, station]) => station);
         const named = (point) =>
             point && { ...point, ...others.find((station) => station.x === point.x && station.y === point.y) };
         const current = named(dropOff());
@@ -5563,7 +5585,9 @@
         const spot = (way) => `${way.deposit.x},${way.deposit.y}`;
         const shown = new Set(lines.filter((line) => line.way).map((line) => spot(line.way)));
         const toStation = (way) => Math.min(Infinity, ...dropOffChoices(way.deposit).map((station) => station.distance));
-        const [near] = [...ways].sort((a, b) => toStation(a) - toStation(b) || b.deposit.quality - a.deposit.quality);
+        // Worked out once for each spot, not again at every comparison of the sort
+        const closeness = new Map(ways.map((way) => [way, toStation(way)]));
+        const [near] = [...ways].sort((a, b) => closeness.get(a) - closeness.get(b) || b.deposit.quality - a.deposit.quality);
         const [rich] = [...ways].sort((a, b) => b.deposit.quality - a.deposit.quality || a.total - b.total);
         const extra = [
             [near, 'Near a station: ', 'The spot closest to a station, for unloading and coming back.'],
