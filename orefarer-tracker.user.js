@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Orefarer Tracker
 // @namespace    orefarer-tools
-// @version      1.26.6
+// @version      1.27.0
 // @description  Tracks your production jobs and asteroid deposits, and plans drone hauling. Sends nothing to the game. Optionally presses max in the refine dialog, and shares asteroid sightings (and the game's station and hotspot lists) on a shared map (both off by default).
 // @author       Celasha and Claude, thank you to Bromancing_Llama, creator of the Orefarer Tools wiki and calculators
 // @license      CC-BY-NC-SA-4.0
@@ -21,7 +21,7 @@
 (function () {
     'use strict';
 
-    const VERSION = '1.26.6'; // Shown under Settings. Keep the same as @version above
+    const VERSION = '1.27.0'; // Shown under Settings. Keep the same as @version above
     const DATA_KEY = 'orefarerTracker.data';
     const UI_KEY = 'orefarerTracker.ui';
     const SERVICES = { refiners: 'Refine', '3d_printers': 'Print', factories: 'Fabricate' };
@@ -375,6 +375,7 @@
         hiddenNotices: [], // Kinds of pop-up notice you have hidden
         hideTimeUntilFull: false, // Hide the game's own figure while drones keep up
         showHotspots: true, // Name each hotspot on the game's map
+        showShared: true, // Ring asteroids others found on the game's map, while sharing
         showRange: true, // Outline how far one flight can go
         showDestination: true, // Glow on the tile you are flying to
         warnLaser: true, // Say so when you set off for something your fitted laser cannot mine
@@ -4204,6 +4205,17 @@
                 'Name the hotspots',
                 'Writes the material on each hotspot the game has sent, over the map.'
             ),
+            ...(sharing()
+                ? [
+                      setting(
+                          'showShared',
+                          'Ring asteroids others found',
+                          'A dashed ring, in the colour of its best material, on each asteroid another member reported ' +
+                              'to the shared map that the game is not showing you. Fainter the older the report. ' +
+                              "Hover the tile for what it holds and who saw it. Clicks go to the game's map as usual."
+                      ),
+                  ]
+                : []),
             setting(
                 'showDestination',
                 'Glow on where you are flying to',
@@ -7434,7 +7446,7 @@
     // What the game puts on the map itself is cut out: see mapHoles
 
     const FLIGHT_LIMIT = { 1: 50, 2: 75, 3: 100, 4: 100 }; // Longest single flight by ship tier, as the game has it
-    let overlay = null; // { frame, range, edge, labels, goal }
+    let overlay = null; // { frame, range, edge, labels, goal, rings }
 
     /** The bottom edge was gathered column by column, each as right then left. Walk the columns backwards */
     const reversedPairs = (points) =>
@@ -7514,24 +7526,85 @@
         }
         range.append(edge);
         const labels = node('position:absolute;inset:0');
+        const rings = node('position:absolute;inset:0');
         const goal = element('div', { className: 'goal' });
-        frame.append(range, goal, labels);
+        frame.append(range, rings, goal, labels);
         host.setAttribute('data-orefarer-map', '');
         host.attachShadow({ mode: 'open' }).append(element('style', { textContent: GLOW }), frame);
         document.body.appendChild(host);
-        overlay = { frame, range, edge, labels, goal };
+        overlay = { frame, range, edge, labels, goal, rings };
         return overlay;
+    }
+
+    const showingShared = () => Boolean(ui.showShared && sharing());
+
+    /** An asteroid another member reported, on a tile the game is not showing you: the one to ring. Else null */
+    function sharedReport(x, y) {
+        const key = `${x},${y}`;
+        const asteroid = data.asteroids[key];
+        return asteroid?.seenBy && !locations.has(key) ? asteroid : null;
+    }
+
+    const RING_FADE = 7 * 86400; // A report this old is drawn at its faintest
+
+    // The game stops drawing asteroids when a tile is smaller than this, in its own pixels, and so do the rings
+    const ASTEROID_ZOOM = 38;
+
+    /** Dashed rings on others' reports within the map's view */
+    function drawSharedRings(rings, spot, box, size, scale) {
+        const now = serverNow();
+        const side = Math.min(40, Math.max(6, size * scale * 0.7));
+        const shown = !showingShared() || size < ASTEROID_ZOOM
+            ? []
+            : Object.values(data.asteroids)
+                  .filter((asteroid) => sharedReport(asteroid.x, asteroid.y))
+                  .map((asteroid) => ({ asteroid, ...spot(asteroid) }))
+                  .filter(({ x, y }) => x > -side && x < box.width + side && y > -side && y < box.height + side);
+        while (rings.children.length < shown.length) {
+            const ring = element('div');
+            ring.style.cssText =
+                'position:absolute;box-sizing:border-box;border:2px dashed;border-radius:50%;transform:translate(-50%,-50%)';
+            rings.append(ring);
+        }
+        [...rings.children].forEach((ring, index) => {
+            const entry = shown[index];
+            ring.style.display = entry ? '' : 'none';
+            if (!entry) return;
+            const best = [...entry.asteroid.deposits].sort((a, b) => b.quality - a.quality)[0];
+            const age = Math.max(0, now - entry.asteroid.seenAt);
+            Object.assign(ring.style, {
+                left: `${entry.x}px`,
+                top: `${entry.y}px`,
+                width: `${side}px`,
+                height: `${side}px`,
+                borderColor: ORE_COLOURS[best?.material] ?? '#c9a7ff',
+                opacity: String(Math.max(0.35, 1 - (0.65 * age) / RING_FADE)),
+            });
+        });
+    }
+
+    /** What another member reported on a tile, for the game's tooltip. '' where there is nothing to add */
+    function sharedTipText(x, y) {
+        if (!showingShared()) return '';
+        const asteroid = sharedReport(x, y);
+        if (!asteroid) return '';
+        const held = [...asteroid.deposits]
+            .sort((a, b) => b.quality - a.quality)
+            .map((deposit) => `${words(deposit.material)} ${(deposit.quality * 100).toFixed(0)}%`)
+            .join(', ');
+        const ringed = (mapView()?.size ?? 0) >= ASTEROID_ZOOM ? ' (dashed ring)' : '';
+        return `Shared map${ringed}: ${held} · seen ${lastSeen(asteroid.seenAt).text} by ${asteroid.seenBy}`;
     }
 
     function drawMapExtras() {
         const to = ui.showDestination ? destination() : null;
-        const map = (ui.showHotspots || ui.showRange || to) && mapView();
+        const map = (ui.showHotspots || ui.showRange || showingShared() || to) && mapView();
         if (!map) {
             if (overlay) overlay.frame.hidden = true;
             if (overlay) overlay.frame.style.display = 'none';
             return;
         }
-        const { frame, range, edge, labels, goal } = mapOverlay();
+        const { frame, range, edge, labels, goal, rings } = mapOverlay();
         const { box, center, offset, size, scale } = map;
         Object.assign(frame.style, {
             display: '',
@@ -7577,6 +7650,8 @@
             });
         }
 
+        drawSharedRings(rings, spot, box, size, scale);
+
         const shown = (ui.showHotspots ? (data.hotspots ?? []) : [])
             .map((hotspot) => ({ ...spot(hotspot), name: words(hotspot.materialId) }))
             .filter(({ x, y }) => x > -40 && x < box.width + 40 && y > -20 && y < box.height + 20);
@@ -7599,7 +7674,7 @@
 
     /** Redraws every frame while either is switched on, so they stay put as the map is dragged */
     function followMap() {
-        mapping = ui.showHotspots || ui.showRange || (ui.showDestination && Boolean(destination()));
+        mapping = ui.showHotspots || ui.showRange || showingShared() || (ui.showDestination && Boolean(destination()));
         drawMapExtras();
         if (mapping) requestAnimationFrame(followMap);
     }
@@ -7632,6 +7707,7 @@
                     }
                 }
             }
+            if (x !== undefined) text = [text, sharedTipText(Number(x), Number(y))].filter(Boolean).join('\n');
             note(tip, text, '', 'display:block;white-space:pre-line;opacity:.85');
         }
     }

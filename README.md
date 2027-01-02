@@ -57,7 +57,7 @@ production and what your asteroids hold, and helps plan mining, hauling and craf
 - **Settings:** among other things, asking prices or buy orders for every credit figure, which finished station jobs
   pop up a notice, and whether level-ups, talent points and commission notices show.
 - **Map tooltips:** the flying time to the tile under your cursor, and by slingshot where that is quicker.
-- **Map:** a glow on where you are flying, hotspot names and an outline of how far one flight can go.
+- **Map:** a glow on where you are flying, hotspot names and an outline of how far one flight can go. While sharing, a dashed ring on asteroids other members reported that the game is not showing you, hidden when zoomed out as the game hides its own.
 - **Ships:** the ships you own, where they are and what is fitted. The Craft tab can plan building one.
 - **Skills:** Printer and Fabricator level, XP to the next, and XP per minute of job time measured from the jobs you
   collect. Captain XP to your target level, measured from your own flights in the same type and tier of ship, and where to fly next to cross the most new space.
