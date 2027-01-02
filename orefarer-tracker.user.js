@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Orefarer Tracker
 // @namespace    orefarer-tools
-// @version      1.27.1
-// @description  Tracks your production jobs and asteroid deposits, and plans drone hauling. Sends nothing to the game. Optionally presses max in the refine dialog, and shares asteroid sightings (and the game's station and hotspot lists) on a shared map (both off by default).
+// @version      1.28.0
+// @description  Tracks your production jobs and asteroid deposits, and plans drone hauling. Sends nothing to the game. Optionally presses max in the refine dialog, and shares asteroid sightings (and the station, hotspot and player station lists the game shows) on a shared map (both off by default).
 // @author       Celasha and Claude, thank you to Bromancing_Llama, creator of the Orefarer Tools wiki and calculators
 // @license      CC-BY-NC-SA-4.0
 // @match        https://play.orefarer.space/*
@@ -21,7 +21,7 @@
 (function () {
     'use strict';
 
-    const VERSION = '1.27.1'; // Shown under Settings. Keep the same as @version above
+    const VERSION = '1.28.0'; // Shown under Settings. Keep the same as @version above
     const DATA_KEY = 'orefarerTracker.data';
     const UI_KEY = 'orefarerTracker.ui';
     const SERVICES = { refiners: 'Refine', '3d_printers': 'Print', factories: 'Fabricate' };
@@ -523,6 +523,8 @@
 
     // Player stations (the game's player bases) as the map lists them: id -> the name the game shows. Not saved
     const baseNames = new Map();
+    // And what the game shows of each, for the shared map: id -> { name, x, y, owner, services, public }. Not saved
+    const baseSites = new Map();
     const baseName = (site) => site.customName || (site.ownerName ? `${site.ownerName}’s Player Station` : null);
 
     function readBaseList(sites) {
@@ -531,6 +533,17 @@
             const name = site?.id && baseName(site);
             if (!name) continue;
             baseNames.set(site.id, name);
+            if (Number.isInteger(site.x) && Number.isInteger(site.y)) {
+                baseSites.set(site.id, {
+                    name,
+                    x: site.x,
+                    y: site.y,
+                    owner: typeof site.ownerName === 'string' ? site.ownerName : null,
+                    services: Array.isArray(site.services) ? site.services.filter((one) => typeof one === 'string') : [],
+                    // The owner's choice. One not public only reaches members of the shared map
+                    public: site.publiclyVisible === true,
+                });
+            }
             if (data.stations[site.id]?.playerBase) data.stations[site.id].name = name; // Renamed since
         }
     }
@@ -790,7 +803,9 @@
 
     /**
      * The game's public lists, the same for every player: each station's name, tile, type, faction, specialty and
-     * phase, and each hotspot's tile and material. Nothing of yours: not your storage, jobs, or which you use
+     * phase, and each hotspot's tile and material. Nothing of yours: not your storage, jobs, or which you use.
+     * Also the player stations your game shows (name, tile, owner, services, whether public); the map gives the ones
+     * not public to members only (asked for by the script's author on 2027-01-02)
      */
     function publicPlaces() {
         const stations = Object.values(data.stations)
@@ -808,7 +823,8 @@
             }))
             .sort((a, b) => a.x - b.x || a.y - b.y);
         const hotspots = (data.hotspots ?? []).map(({ x, y, materialId }) => ({ x, y, material: materialId }));
-        return { stations, hotspots };
+        const bases = [...baseSites.values()].sort((a, b) => a.x - b.x || a.y - b.y);
+        return { stations, hotspots, bases };
     }
 
     /** Sends your new sightings, then fetches everyone's since last time */
@@ -5000,6 +5016,13 @@
     const stillShort = ({ deposit, ore, mine, stop }) =>
         Math.ceil(ore * deposit.quality * (1 - stop.seconds / mine)).toLocaleString();
 
+    /**
+     * Whether drones keep up and nothing but the drop-off's storage stops it before you have all of it. A full store
+     * is yours to clear, so it still counts as nonstop; drone fuel or the asteroid running out does not
+     */
+    const endless = ({ setup, stop, mine }) =>
+        setup.share >= 1 && (stop.seconds >= mine || stop.reason.endsWith(' is full'));
+
     /** Whether you get the amount before mining stops, and ∞ where drones keep up */
     function verdict({ deposit, ore, setup, mine, stop, runs }, mining, drones) {
         const material = deposit.material.replace(/ /g, '_');
@@ -5042,8 +5065,17 @@
         const marks = [
             ' ',
             mark(runs === 1 ? '✓' : '⚠', [sentence, ...detail].join('\n'), runs === 1 ? 'explained ready' : 'explained'),
-            setup.share >= 1 ? ' ' : '',
-            setup.share >= 1 ? mark('∞', 'Drones can keep up, so you can leave it mining past what you need.') : '',
+            // Not where drone fuel or the asteroid would end it first; a full drop-off you can clear
+            endless({ setup, stop, mine }) ? ' ' : '',
+            endless({ setup, stop, mine })
+                ? mark(
+                      '∞',
+                      runs === 1
+                          ? 'Drones can keep up, so you can leave it mining past what you need.'
+                          : `Drones can keep up. Only room at ${setup.station.name} stops it: make room there and it ` +
+                                'keeps going.'
+                  )
+                : '',
             spare ? ' · ' : '',
             spare ? mark('fit laser', fit) : '',
         ];
@@ -5620,7 +5652,22 @@
         const closeness = new Map(ways.map((way) => [way, toStation(way)]));
         const [near] = [...ways].sort((a, b) => closeness.get(a) - closeness.get(b) || b.deposit.quality - a.deposit.quality);
         const [rich] = [...ways].sort((a, b) => b.deposit.quality - a.deposit.quality || a.total - b.total);
+        // For leaving it mining overnight: drones keep up and neither drone fuel nor the asteroid stops it first (a full
+        // drop-off you can clear). Of those, the one closest to home, then the one that lasts longest
+        const home = data.mining?.home;
+        const [overnight] = home
+            ? ways
+                  .filter(endless)
+                  .sort((a, b) => gap(a.deposit, home) - gap(b.deposit, home) || b.stop.seconds - a.stop.seconds)
+            : [];
         const extra = [
+            [
+                overnight,
+                'Nonstop near home: ',
+                'The closest spot to your home station where drones keep up (∞), for leaving it running, such as ' +
+                    'overnight. Neither drone fuel nor the asteroid runs out first; if the drop-off fills, Stops early? ' +
+                    'says when, so make room there.',
+            ],
             [near, 'Near a station: ', 'The spot closest to a station, for unloading and coming back.'],
             [rich, 'Best quality: ', 'The highest quality seen: less ore to mine, carry and refine.'],
         ];
