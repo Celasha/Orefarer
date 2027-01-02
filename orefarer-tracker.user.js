@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Orefarer Tracker
 // @namespace    orefarer-tools
-// @version      1.27.0
+// @version      1.27.1
 // @description  Tracks your production jobs and asteroid deposits, and plans drone hauling. Sends nothing to the game. Optionally presses max in the refine dialog, and shares asteroid sightings (and the game's station and hotspot lists) on a shared map (both off by default).
 // @author       Celasha and Claude, thank you to Bromancing_Llama, creator of the Orefarer Tools wiki and calculators
 // @license      CC-BY-NC-SA-4.0
@@ -21,7 +21,7 @@
 (function () {
     'use strict';
 
-    const VERSION = '1.27.0'; // Shown under Settings. Keep the same as @version above
+    const VERSION = '1.27.1'; // Shown under Settings. Keep the same as @version above
     const DATA_KEY = 'orefarerTracker.data';
     const UI_KEY = 'orefarerTracker.ui';
     const SERVICES = { refiners: 'Refine', '3d_printers': 'Print', factories: 'Fabricate' };
@@ -5906,6 +5906,15 @@
         const lines = sources(entry);
         const cards = lines.map((line) => line.card).filter(Boolean);
         const open = cards.length > 0 && openSources.has(entry.id);
+        // An arrow before the name says the row opens, as on the Inventory tab
+        if (cards.length) {
+            const arrow = mark(
+                open ? '▾' : '▸',
+                open ? 'Click the row to close the comparison' : 'Click the row to compare spots for this material side by side',
+                'explained'
+            );
+            cells = [element('span', {}, [arrow, ' ', cells[0]]), ...cells.slice(1)];
+        }
         // Opened, the box below covers every spot, so only the first line stays, and refining what you hold.
         // Spots added only for comparing are never a line of their own
         const rows = (open ? lines.filter((line, index) => !index || line.keep) : lines.filter((line) => !line.cardOnly)).map((line, index) =>
@@ -6058,7 +6067,11 @@
             const remove = element('button', { type: 'button', textContent: '✕', title: 'Take off the craft log' });
             remove.addEventListener('click', () => setUi({ craftList: saved(list.filter((_, at) => at !== index)) }));
             const name = element('span', { className: 'title', textContent: words(entry.id) });
-            return element('div', { className: 'build' }, [name, '× ', quantity, remove]);
+            // Only as wide as the name, so the amount and ✕ sit right beside it rather than across the panel
+            name.style.flex = '0 1 auto';
+            const line = element('div', { className: 'build' }, [name, ' × ', quantity, remove]);
+            line.style.alignItems = 'center';
+            return line;
         });
         return [...entries, ...planContent(list)];
     }
